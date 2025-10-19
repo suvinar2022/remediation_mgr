@@ -1,0 +1,698 @@
+create procedure sp_AssessmentManualInsert(IN proxyPath varchar(255), IN basePath varchar(255), IN resPath varchar(255),
+                                           IN consuTypeId varchar(200), IN consumBreadhId varchar(200),
+                                           IN dataSensiId varchar(200), IN sttId varchar(200), IN ctcId varchar(200),
+                                           IN buildID varchar(200), IN intkId varchar(200), IN uniqueEval int,
+                                           IN org varchar(200), IN env varchar(200), IN pla varchar(200),
+                                           IN modifiedBy varchar(200))
+BEGIN
+	DECLARE spApiId INT;
+    DECLARE spConsumerTypeId INT;
+    DECLARE spConsumptionBreadhId INT;
+    DECLARE spDataSensitivityId INT;
+    DECLARE spStateId INT;
+    DECLARE spContactId INT;
+    DECLARE spIntakeId INT;
+    DECLARE spOrgEnvId INT;   
+    
+    SELECT id INTO spApiId FROM apis WHERE apiProxyPath = proxyPath AND apiBasePath = basePath AND apiResourcePath = resPath;    
+    SELECT id INTO spConsumerTypeId FROM consumertypes WHERE name = consuTypeId;
+    SELECT id INTO spConsumptionBreadhId FROM consumptionbreadths WHERE name = consumBreadhId;
+    SELECT id INTO spDataSensitivityId FROM datasensitivities WHERE name = dataSensiId;
+    SELECT id INTO spStateId FROM states WHERE name = sttId;
+    SELECT id INTO spContactId FROM contacts WHERE name = ctcId;
+    SELECT id INTO spIntakeId FROM intakes WHERE name = intkId;
+    SELECT aoe.id INTO spOrgEnvId
+	FROM apiOrgEnvironments aoe 
+	JOIN apiplatforms p ON p.id = aoe.platform
+	JOIN organizations o ON o.id = aoe.organization
+	JOIN environment e ON e.id = aoe.environment
+	WHERE o.orgName LIKE CONCAT('%', org, '%')  
+	AND e.envName IN (env)
+	AND p.name LIKE CONCAT('%', pla, '%');
+    
+    IF spContactId IS NULL THEN
+		SIGNAL SQLSTATE 'ERROR' SET MESSAGE_TEXT = 'Column "assessorId" cannot be null';
+	END IF;
+    
+    IF spOrgEnvId IS NULL THEN
+		SIGNAL SQLSTATE 'ERROR' SET MESSAGE_TEXT = 'Column "orgEnvId" cannot be null';
+	END IF;
+    
+    INSERT INTO assessments (`apiId`, `consumerTypeId`, `consumptionBreadthId`, `dataSensitivityId`, `stateId`, `submittedDate`, `assessorId`, `buildID`, `intakeId`, `uniqueEval`, `orgEnvId`, `dateAdded`, `dateModified`, `lastModifiedBy`) 
+    VALUES (spApiId, spConsumerTypeId, spConsumptionBreadhId, spDataSensitivityId, spStateId, CURDATE(), spContactId, buildID, spIntakeId, uniqueEval, spOrgEnvId, NOW(), NOW(), modifiedBy);
+END;
+
+create procedure usp_changeAssessmentStatus(IN assessmentID_in int, IN status_in varchar(30))
+begin
+
+DECLARE apiId_in int;
+DECLARE StateId_in int;
+
+SELECT id INTO StateId_in from states WHERE name = status_in;
+SELECT apiId INTO apiId_in from  assessments WHERE ID = assessmentID_in;
+
+#######################################################
+#Update Assessment Status 
+#######################################################
+UPDATE assessments
+SET stateId = StateId_in
+WHERE id = assessmentID_in;
+
+#######################################################
+#Picking the max eval date per API and flagging the latest Assessment
+#######################################################
+DROP temporary table if exists tt_assessmentswithmaxevaldate;
+create temporary table tt_assessmentswithmaxevaldate as
+select a.apiId, a.id assessmentId,  submittedDate,
+CASE WHEN MAX(submittedDate) OVER(partition by a.Id)  = MAX(submittedDate) OVER(partition by apiId)
+AND ROW_NUMBER() OVER(partition by apiId,submittedDate ORDER BY a.id desc ) =1 THEN 1 ELSE 0 END LatestAssessment
+from  assessments a 
+WHERE a.apiId = apiId_in
+;
+
+#######################################################
+#Picking latest AssessmentID, evalDate and dateInformed
+#######################################################
+DROP temporary table if exists tt_assessmentswithmaxevaldateandsupercededId;
+create temporary table tt_assessmentswithmaxevaldateandsupercededId as
+select *,
+MAX(CASE WHEN LatestAssessment = 1 THEN assessmentId END)  OVER(partition by apiId) LatestAssessmentId,
+MAX(CASE WHEN LatestAssessment = 1 THEN submittedDate END)  OVER(partition by apiId) MaxsubmittedDate
+from tt_assessmentswithmaxevaldate;
+
+CREATE INDEX tt_assessmentId ON tt_assessmentswithmaxevaldateandsupercededId (assessmentId);
+#######################################################
+#Selecting the assessment results for the latest assessments where present flag is set
+#######################################################
+DROP temporary table if exists tt_latestAssessmentResults;
+create temporary table tt_latestAssessmentResults AS
+select t.apiId, t.assessmentId,  t.submittedDate, t.LatestAssessmentId, t.LatestAssessment, r.id resultId, r.standardId, r.completedDate, present, r.dateInformed
+from tt_assessmentswithmaxevaldateandsupercededId t
+join assessmentresults r on t.assessmentId = r.assessmentId
+where LatestAssessment = 1
+and present =1;
+
+#######################################################
+##Selecting the assessment results for the old assessments where present flag is not set
+#######################################################
+DROP temporary table if exists tt_oldAssessmentResults;
+create temporary table tt_oldAssessmentResults AS
+select t.apiId, t.assessmentId, t.submittedDate, t.LatestAssessment, r.dateInformed, t.LatestAssessmentId, r.id resultId, r.standardId, r.completedDate, present
+from tt_assessmentswithmaxevaldateandsupercededId t
+join assessmentresults r on t.assessmentId = r.assessmentId
+where LatestAssessment = 0
+and present =0
+;
+
+#######################################################
+#Selecting the old and latest assessment results for matching APIs and Standards
+#######################################################
+DROP temporary table if exists tt_finaldataset1;
+create temporary table tt_finaldataset1 as
+select l.apiId, l.assessmentId LatestassessmentId, l.submittedDate latestsubmittedDate, l.LatestAssessment,
+l.resultId latestresultId, l.standardId lateststandardId, l.completedDate latestcompleteddate, l.present latestpresent,
+ o.assessmentId oldassessmentId, o.submittedDate oldsubmittedDate, o.LatestAssessment OldLatestAssessment,
+o.resultId oldresultId, o.standardId oldstandardId, o.completedDate oldcompleteddate, o.present oldpresent,
+r.id resultId, r.completedDate, r.present, o.dateInformed olddateInformed, l.dateInformed latestdateInformed#, MIN(r.dateInformed) OVER (Partition by o.apiId,o.standardId) MindateInformed
+from tt_latestAssessmentResults l
+join tt_oldAssessmentResults o   on o.apiId = l.apiId and o.standardId = l.standardId
+join assessmentresults r on r.id = o.resultId;
+
+SET SQL_SAFE_UPDATES = 0;
+
+#######################################################
+#Update supersededByID on Older assessments
+#######################################################
+UPDATE assessments tgt
+JOIN tt_assessmentswithmaxevaldateandsupercededId t on tgt.id = t.assessmentId
+SET supersededById = t.LatestAssessmentId
+,tgt.dateModified = current_timestamp()
+WHERE t.LatestAssessment =0
+and supersededById IS NULL;
+
+
+
+
+#######################################################
+#Updating AssessmentResults.CompletedDate from Assessment.latestsubmittedDate for superseded Assessments that are in Review state
+#######################################################
+UPDATE assessmentresults tgt 
+JOIN tt_finaldataset1 t on tgt.id= t.resultId
+JOIN assessments asm on tgt.assessmentId = asm.id
+SET tgt.completedDate = t.latestsubmittedDate
+,tgt.dateInformed = t.latestsubmittedDate
+,tgt.dateModified = current_timestamp()
+WHERE tgt.completedDate IS NULL
+and asm.stateId = 1; #Superseded Assessment status is in review
+
+
+#######################################################
+#Updating AssessmentResults.CompletedDate from Assessment.latestsubmittedDate for superseded Assessments that are in Pass/Fail state
+#######################################################
+UPDATE assessmentresults tgt 
+JOIN tt_finaldataset1 t on tgt.id= t.resultId
+JOIN assessments asm on tgt.assessmentId = asm.id
+SET tgt.completedDate = t.latestsubmittedDate
+,tgt.dateInformed = CASE WHEN tgt.dateInformed IS NULL THEN t.latestsubmittedDate ELSE tgt.dateInformed END
+,tgt.dateModified = current_timestamp()
+WHERE tgt.completedDate IS NULL
+and asm.stateId IN (2,3) ; #Superseded Assessment status is Pass/Fail
+
+
+
+#######################################################
+#Update Status for superseded assessments
+#######################################################
+UPDATE assessments tgt
+JOIN (
+		SELECT r.assessmentId, MAX(CASE WHEN finalSLAId IN (2,3) and present=0 THEN 3 ELSE 2 END) State
+		FROM assessments a
+		JOIN assessmentresults r on a.Id = r.assessmentId
+		where supersededById IS NOT NULL
+		GROUP BY r.assessmentId
+	) t
+    on t.assessmentId = tgt.Id
+SET stateId = State
+,tgt.dateModified = current_timestamp()
+WHERE stateId <> State
+;
+    
+#######################################################
+#Drop temporary tables
+#######################################################
+DROP temporary table tt_finaldataset1;
+DROP temporary table tt_oldAssessmentResults;
+DROP temporary table tt_latestAssessmentResults;
+DROP temporary table tt_assessmentswithmaxevaldate;
+DROP temporary table tt_assessmentswithmaxevaldateandsupercededId;
+
+end;
+
+create procedure usp_executeDuplicateSupersessionByApiId(IN apiIdValue1 int)
+BEGIN
+    -- Declare variables to store column values
+    DECLARE assessmentId INT;
+    DECLARE apiIdValue INT;
+    DECLARE supersededByIdValue INT DEFAULT 0;
+    DECLARE evalDateValue DATE;
+    DECLARE submittedDateValue DATE;
+    DECLARE dateAddedValue TIMESTAMP;
+    DECLARE dateModifiedValue TIMESTAMP;
+
+    -- Declare variables to store previous values
+    DECLARE prevAssessmentId INT DEFAULT 0;
+    DECLARE prevSubmittedDate DATE DEFAULT '1970-01-01';
+    DECLARE prevSupersededById INT DEFAULT 0;
+    DECLARE done BOOLEAN DEFAULT FALSE;
+    DECLARE ci INT;
+	DECLARE initId INT;
+    
+    -- Declare a cursor to iterate over the result set
+    DECLARE cur CURSOR FOR
+        SELECT CAST(@s:=@s+1 AS UNSIGNED) AS ci, id, apiId, IFNULL(supersededById,0) as supersededById, evalDate, submittedDate, dateAdded, dateModified
+        FROM api_assessment.assessments, (SELECT @s:= 0) AS s
+        WHERE apiId = apiIdValue1
+        ORDER BY id, submittedDate;
+    -- Declare a variable to handle 'Not Found' condition
+    -- DECLARE CONTINUE HANDLER FOR NOT FOUND
+		-- SELECT CONCAT('Declare a variable to handle -Not Found- condition. ',done) AS DebugMessage0;
+        -- SET done = TRUE;
+	SELECT apiIdValue1 AS DebugMessage50;
+	-- SELECT 'Open the cursor.' AS DebugMessage1;
+    -- Open the cursor
+    OPEN cur;
+    -- Start looping through the result set
+	-- SELECT 'Start looping through the result set.' AS DebugMessage2;
+    assessment_loop: LOOP
+        -- Fetch the values into variables
+        -- SELECT 'Fetch the values into variables.' AS DebugMessage3;
+        FETCH cur INTO ci, assessmentId, apiIdValue, supersededByIdValue, evalDateValue, submittedDateValue, dateAddedValue, dateModifiedValue;
+		-- SELECT CONCAT('Processing Assessment: ',ci, assessmentId,'*',apiIdValue,'*',supersededByIdValue,'*',evalDateValue,'*',submittedDateValue,'*',dateAddedValue,'*',dateModifiedValue) AS DebugMessage40;
+        -- Check if there are no more rows to process
+        -- SELECT 'Check if there are no more rows to process.' AS DebugMessage4;
+        IF done THEN
+            LEAVE assessment_loop;
+        END IF;
+        -- SELECT CONCAT('Processing Assessment ID: ', assessmentId,' supersededByIdValue: ',supersededByIdValue,' prevSupersededById: ',prevSupersededById) AS DebugMessage6;
+        -- Check if supersededById is the same as the previous row
+        SELECT concat('supersededByIdValue: ',supersededByIdValue,' prevSupersededById: ',prevSupersededById) AS data0;
+        IF supersededByIdValue = prevSupersededById THEN -- OR supersededByIdValue = NULL AND prevSupersededById = NULL
+			SELECT concat('supersededByIdValue: ',supersededByIdValue,' prevSupersededById: ',prevSupersededById) AS data1;
+            -- Compare submittedDate with the previous row
+            IF prevSubmittedDate < submittedDateValue  THEN
+				SELECT concat('supersededByIdValue: ',supersededByIdValue,' prevSupersededById: ',prevSupersededById) AS data2;
+                -- SELECT 'Updating supersededById with previous id.' AS DebugMessage7;
+                -- Update the previous row's supersededById with the current id
+				-- SELECT CONCAT('initId: ', initId) AS DebugMessage70;
+				--	UPDATE assessments
+				--	SET supersededById = assessmentId
+				--	WHERE id = initId;
+                -- END IF;
+                UPDATE assessments
+                SET supersededById = assessmentId
+                WHERE id = prevAssessmentId;
+            ELSEIF submittedDateValue = prevSubmittedDate THEN
+                -- SELECT 'Comparing previous id and current id.' AS DebugMessage8;
+                -- If submittedDate is the same, compare previous id and current id
+                IF prevAssessmentId < assessmentId THEN
+                    -- SELECT 'Updating supersededById with current id.' AS DebugMessage9;
+                    -- Update the previous row's supersededById with the current id
+                    UPDATE assessments
+                    SET supersededById = assessmentId
+                    WHERE id = prevAssessmentId;
+				ELSEIF prevAssessmentId <> assessmentId THEN
+					SET done = TRUE;
+                END IF;
+            END IF;
+        END IF;
+        -- Store current values for the next iteration
+        SET prevAssessmentId = assessmentId;
+        SET prevSubmittedDate = submittedDateValue;
+        SET prevSupersededById = supersededByIdValue;
+    END LOOP;
+    -- Close the cursor
+    CLOSE cur;
+END;
+
+create procedure usp_executeSupersessionByAPIID(IN apiId_in int)
+begin
+
+#######################################################
+#Picking the max eval date per API and flagging the latest Assessment
+#######################################################
+DROP temporary table if exists tt_assessmentswithmaxevaldate;
+create temporary table tt_assessmentswithmaxevaldate as
+select a.apiId, a.id assessmentId,  submittedDate,
+CASE WHEN MAX(submittedDate) OVER(partition by a.Id)  = MAX(submittedDate) OVER(partition by apiId)
+AND ROW_NUMBER() OVER(partition by apiId,submittedDate ORDER BY a.id desc ) =1 THEN 1 ELSE 0 END LatestAssessment
+from  assessments a 
+WHERE a.apiId = apiId_in
+;
+
+#######################################################
+#Picking latest AssessmentID, evalDate and dateInformed
+#######################################################
+DROP temporary table if exists tt_assessmentswithmaxevaldateandsupercededId;
+create temporary table tt_assessmentswithmaxevaldateandsupercededId as
+select *,
+MAX(CASE WHEN LatestAssessment = 1 THEN assessmentId END)  OVER(partition by apiId) LatestAssessmentId,
+MAX(CASE WHEN LatestAssessment = 1 THEN submittedDate END)  OVER(partition by apiId) MaxsubmittedDate
+
+from tt_assessmentswithmaxevaldate;
+
+CREATE INDEX tt_assessmentId ON tt_assessmentswithmaxevaldateandsupercededId (assessmentId);
+#######################################################
+#Selecting the assessment results for the latest assessments where present flag is set
+#######################################################
+DROP temporary table if exists tt_latestAssessmentResults;
+create temporary table tt_latestAssessmentResults AS
+select t.apiId, t.assessmentId,  t.submittedDate, t.LatestAssessmentId, t.LatestAssessment, r.id resultId, r.standardId, r.completedDate, present, r.dateInformed
+from tt_assessmentswithmaxevaldateandsupercededId t
+join assessmentresults r on t.assessmentId = r.assessmentId
+where LatestAssessment = 1
+-- and present =1
+;
+
+#######################################################
+##Selecting the assessment results for the old assessments where present flag is not set
+#######################################################
+DROP temporary table if exists tt_oldAssessmentResults;
+create temporary table tt_oldAssessmentResults AS
+select t.apiId, t.assessmentId, t.submittedDate, t.LatestAssessment, r.dateInformed, t.LatestAssessmentId, r.id resultId, r.standardId, r.completedDate, present
+from tt_assessmentswithmaxevaldateandsupercededId t
+join assessmentresults r on t.assessmentId = r.assessmentId
+where LatestAssessment = 0
+-- and present =0
+;
+
+#######################################################
+#Selecting the old and latest assessment results for matching APIs and Standards
+#######################################################
+DROP temporary table if exists tt_finaldataset1;
+create temporary table tt_finaldataset1 as
+select l.apiId, l.assessmentId LatestassessmentId, l.submittedDate latestsubmittedDate, l.LatestAssessment,
+l.resultId latestresultId, l.standardId lateststandardId, l.completedDate latestcompleteddate, l.present latestpresent,
+ o.assessmentId oldassessmentId, o.submittedDate oldsubmittedDate, o.LatestAssessment OldLatestAssessment,
+o.resultId oldresultId, o.standardId oldstandardId, o.completedDate oldcompleteddate, o.present oldpresent,
+r.id resultId, r.completedDate, r.present, o.dateInformed olddateInformed, l.dateInformed latestdateInformed#, MIN(r.dateInformed) OVER (Partition by o.apiId,o.standardId) MindateInformed
+from tt_latestAssessmentResults l
+right join tt_oldAssessmentResults o   on o.apiId = l.apiId and o.standardId = l.standardId
+join assessmentresults r on r.id = o.resultId
+where o.present =0
+or l.standardId is null
+;
+
+SET SQL_SAFE_UPDATES = 0;
+
+#######################################################
+#Update supersededByID on Older assessments
+#######################################################
+UPDATE assessments tgt
+JOIN tt_assessmentswithmaxevaldateandsupercededId t on tgt.id = t.assessmentId
+SET supersededById = t.LatestAssessmentId
+,tgt.dateModified = current_timestamp()
+WHERE t.LatestAssessment =0
+and supersededById IS NULL;
+
+
+
+
+#######################################################
+#Updating AssessmentResults.CompletedDate from Assessment.latestsubmittedDate for superseded Assessments that are in Review state
+#######################################################
+UPDATE assessmentresults tgt 
+RIGHT JOIN tt_finaldataset1 t on tgt.id= t.resultId
+JOIN assessments asm on tgt.assessmentId = asm.id
+-- SET tgt.completedDate = t.latestsubmittedDate
+-- ,tgt.dateInformed = t.latestsubmittedDate
+-- ,tgt.dateModified = current_timestamp()
+SET tgt.completedDate = (CASE WHEN (t.latestsubmittedDate AND t.oldpresent=0) IS NULL THEN DATE(NOW()) WHEN (tgt.completedDate IS NULL AND t.oldpresent=0) THEN t.latestsubmittedDate ELSE t.latestsubmittedDate END)
+,tgt.dateInformed = (CASE WHEN (t.latestsubmittedDate AND t.oldpresent=0) IS NULL THEN DATE(NOW()) WHEN (tgt.dateInformed IS NULL AND t.oldpresent=0) THEN t.latestsubmittedDate ELSE tgt.dateInformed END)
+,tgt.dateModified = current_timestamp()
+,tgt.notes = (CASE WHEN ((tgt.notes IS NULL OR tgt.notes= ' ') and t.oldpresent=0) THEN "Closed by Supersession" WHEN (tgt.notes IS NOT NULL and t.oldpresent=0) THEN concat(tgt.notes,". Closed by Supersession") ELSE tgt.notes END)
+WHERE tgt.completedDate IS NULL
+#and tgt.supersededById IS NOT NULL #Assessment has just been superseded
+and asm.stateId = 1; #Superseded Assessment status is in review
+
+#######################################################
+#Updating AssessmentResults.CompletedDate from Assessment.latestsubmittedDate for superseded Assessments that are in Pass/Fail state
+#######################################################
+UPDATE assessmentresults tgt 
+RIGHT JOIN tt_finaldataset1 t on tgt.id= t.resultId
+JOIN assessments asm on tgt.assessmentId = asm.id
+-- SET tgt.completedDate = t.latestsubmittedDate
+-- ,tgt.dateInformed = CASE WHEN tgt.dateInformed IS NULL THEN t.latestsubmittedDate ELSE tgt.dateInformed END
+-- ,tgt.dateModified = current_timestamp()
+SET tgt.completedDate = (CASE WHEN (t.latestsubmittedDate AND t.oldpresent=0) IS NULL THEN DATE(NOW()) WHEN (tgt.completedDate IS NULL AND t.oldpresent=0) THEN t.latestsubmittedDate ELSE t.latestsubmittedDate END)
+,tgt.dateInformed = (CASE WHEN (t.latestsubmittedDate AND t.oldpresent=0) IS NULL THEN DATE(NOW()) WHEN (tgt.dateInformed IS NULL AND t.oldpresent=0) THEN t.latestsubmittedDate ELSE tgt.dateInformed END)
+,tgt.dateModified = current_timestamp()
+,tgt.notes = (CASE WHEN ((tgt.notes IS NULL OR tgt.notes= ' ') and t.oldpresent=0) THEN "Closed by Supersession" WHEN (tgt.notes IS NOT NULL and t.oldpresent=0) THEN concat(tgt.notes,". Closed by Supersession") ELSE tgt.notes END)
+WHERE tgt.completedDate IS NULL
+and asm.stateId IN (2,3) ; #Superseded Assessment status is Pass/Fail
+
+
+
+
+
+#######################################################
+#Update Status for superseded assessments
+#######################################################
+/*
+UPDATE assessments tgt
+JOIN (
+		SELECT r.assessmentId, MAX(CASE WHEN finalSLAId IN (2,3) and present=0 THEN 3 ELSE 2 END) State
+		FROM assessments a
+		JOIN assessmentresults r on a.Id = r.assessmentId
+		where supersededById IS NOT NULL
+		GROUP BY r.assessmentId
+	) t
+    on t.assessmentId = tgt.Id
+SET stateId = State
+,tgt.dateModified = current_timestamp()
+WHERE stateId <> State
+;
+*/
+# Query updated to fix stateId not being properly updated.
+UPDATE assessments tgt
+JOIN (
+ SELECT a2.assessmentId, a3.present, a3.finalSLAId, MAX(CASE WHEN a3.finalSLAId IN (2,3) and a3.present=0 THEN 3 ELSE 2 END) State
+ FROM assessments a 
+ JOIN tt_assessmentswithmaxevaldateandsupercededId a2 ON a.id = a2.assessmentId
+ JOIN assessmentresults a3 ON a2.assessmentId = a2.assessmentId
+ WHERE supersededById IS NOT NULL
+ AND stateId = 1
+ GROUP BY a2.assessmentId
+) t
+SET tgt.stateId = t.State
+, tgt.dateModified  = CURRENT_TIMESTAMP()
+WHERE tgt.id = t.assessmentId;
+    
+#######################################################
+#Drop temporary tables
+#######################################################
+DROP temporary table tt_finaldataset1;
+DROP temporary table tt_oldAssessmentResults;
+DROP temporary table tt_latestAssessmentResults;
+DROP temporary table tt_assessmentswithmaxevaldate;
+DROP temporary table tt_assessmentswithmaxevaldateandsupercededId;
+
+end;
+
+create procedure usp_executeSupersessionByAssessmentID(IN assessmentID_in int)
+begin
+
+DECLARE apiId_in int;
+
+SELECT apiId INTO apiId_in from  assessments WHERE ID = assessmentID_in;
+
+#######################################################
+#Picking the max eval date per API and flagging the latest Assessment
+#######################################################
+DROP temporary table if exists tt_assessmentswithmaxevaldate;
+create temporary table tt_assessmentswithmaxevaldate as
+select a.apiId, a.id assessmentId,  submittedDate,
+CASE WHEN MAX(submittedDate) OVER(partition by a.Id)  = MAX(submittedDate) OVER(partition by apiId)
+AND ROW_NUMBER() OVER(partition by apiId,submittedDate ORDER BY a.id desc ) =1 THEN 1 ELSE 0 END LatestAssessment
+from  assessments a 
+WHERE a.apiId = apiId_in
+;
+
+#######################################################
+#Picking latest AssessmentID, evalDate and dateInformed
+#######################################################
+DROP temporary table if exists tt_assessmentswithmaxevaldateandsupercededId;
+create temporary table tt_assessmentswithmaxevaldateandsupercededId as
+select *,
+MAX(CASE WHEN LatestAssessment = 1 THEN assessmentId END)  OVER(partition by apiId) LatestAssessmentId,
+MAX(CASE WHEN LatestAssessment = 1 THEN submittedDate END)  OVER(partition by apiId) MaxsubmittedDate
+from tt_assessmentswithmaxevaldate;
+
+CREATE INDEX tt_assessmentId ON tt_assessmentswithmaxevaldateandsupercededId (assessmentId);
+#######################################################
+#Selecting the assessment results for the latest assessments where present flag is set
+#######################################################
+DROP temporary table if exists tt_latestAssessmentResults;
+create temporary table tt_latestAssessmentResults AS
+select t.apiId, t.assessmentId,  t.submittedDate, t.LatestAssessmentId, t.LatestAssessment, r.id resultId, r.standardId, r.completedDate, present, r.dateInformed
+from tt_assessmentswithmaxevaldateandsupercededId t
+join assessmentresults r on t.assessmentId = r.assessmentId
+where LatestAssessment = 1;
+-- and present =1;
+
+#######################################################
+##Selecting the assessment results for the old assessments where present flag is not set
+#######################################################
+DROP temporary table if exists tt_oldAssessmentResults;
+create temporary table tt_oldAssessmentResults AS
+select t.apiId, t.assessmentId, t.submittedDate, t.LatestAssessment, r.dateInformed, t.LatestAssessmentId, r.id resultId, r.standardId, r.completedDate, present
+from tt_assessmentswithmaxevaldateandsupercededId t
+join assessmentresults r on t.assessmentId = r.assessmentId
+where LatestAssessment = 0
+-- and present =0
+;
+
+#######################################################
+#Selecting the old and latest assessment results for matching APIs and Standards
+#######################################################
+DROP temporary table if exists tt_finaldataset1;
+create temporary table tt_finaldataset1 as
+select l.apiId, l.assessmentId LatestassessmentId, l.submittedDate latestsubmittedDate, l.LatestAssessment,
+l.resultId latestresultId, l.standardId lateststandardId, l.completedDate latestcompleteddate, l.present latestpresent,
+ o.assessmentId oldassessmentId, o.submittedDate oldsubmittedDate, o.LatestAssessment OldLatestAssessment,
+o.resultId oldresultId, o.standardId oldstandardId, o.completedDate oldcompleteddate, o.present oldpresent,
+r.id resultId, r.completedDate, r.present, o.dateInformed olddateInformed, l.dateInformed latestdateInformed#, MIN(r.dateInformed) OVER (Partition by o.apiId,o.standardId) MindateInformed
+from tt_latestAssessmentResults l
+right join tt_oldAssessmentResults o   on o.apiId = l.apiId and o.standardId = l.standardId
+join assessmentresults r on r.id = o.resultId
+where o.present =0
+or l.standardId is null
+;
+
+SET SQL_SAFE_UPDATES = 0;
+
+#######################################################
+#Update supersededByID on Older assessments
+#######################################################
+UPDATE assessments tgt
+JOIN tt_assessmentswithmaxevaldateandsupercededId t on tgt.id = t.assessmentId
+SET supersededById = t.LatestAssessmentId
+,tgt.dateModified = current_timestamp()
+WHERE t.LatestAssessment =0
+and supersededById IS NULL;
+
+
+
+
+#######################################################
+#Updating AssessmentResults.CompletedDate from Assessment.latestsubmittedDate for superseded Assessments that are in Review state
+#######################################################
+UPDATE assessmentresults tgt 
+RIGHT JOIN tt_finaldataset1 t on tgt.id= t.resultId
+JOIN assessments asm on tgt.assessmentId = asm.id
+-- SET tgt.completedDate = t.latestsubmittedDate
+-- ,tgt.dateInformed = t.latestsubmittedDate
+-- ,tgt.dateModified = current_timestamp()
+SET tgt.completedDate = (CASE WHEN (t.latestsubmittedDate AND t.oldpresent=0) IS NULL THEN DATE(NOW()) WHEN (tgt.completedDate IS NULL AND t.oldpresent=0) THEN t.latestsubmittedDate ELSE t.latestsubmittedDate END)
+,tgt.dateInformed = (CASE WHEN (t.latestsubmittedDate AND t.oldpresent=0) IS NULL THEN DATE(NOW()) WHEN (tgt.dateInformed IS NULL AND t.oldpresent=0) THEN t.latestsubmittedDate ELSE tgt.dateInformed END)
+,tgt.dateModified = current_timestamp()
+,tgt.notes = (CASE WHEN ((tgt.notes IS NULL OR tgt.notes= ' ') and t.oldpresent=0) THEN "Closed by Supersession" WHEN (tgt.notes IS NOT NULL and t.oldpresent=0) THEN concat(tgt.notes,". Closed by Supersession") ELSE tgt.notes END)
+WHERE tgt.completedDate IS NULL
+#and tgt.supersededById IS NOT NULL #Assessment has just been superseded
+and asm.stateId = 1; #Superseded Assessment status is in review
+
+
+#######################################################
+#Updating AssessmentResults.CompletedDate from Assessment.latestsubmittedDate for superseded Assessments that are in Pass/Fail state
+#######################################################
+UPDATE assessmentresults tgt 
+RIGHT JOIN tt_finaldataset1 t on tgt.id= t.resultId
+JOIN assessments asm on tgt.assessmentId = asm.id
+-- SET tgt.completedDate = t.latestsubmittedDate
+-- ,tgt.dateInformed = CASE WHEN tgt.dateInformed IS NULL THEN t.latestsubmittedDate ELSE tgt.dateInformed END
+-- ,tgt.dateModified = current_timestamp()
+-- ,tgt.notes = CASE WHEN (tgt.notes IS NULL OR tgt.notes= ' ') THEN "Closed by Supersession" ELSE concat(tgt.notes,". Closed by Supersession") END
+SET tgt.completedDate = (CASE WHEN (t.latestsubmittedDate AND t.oldpresent=0) IS NULL THEN DATE(NOW()) WHEN (tgt.completedDate IS NULL AND t.oldpresent=0) THEN t.latestsubmittedDate ELSE t.latestsubmittedDate END)
+,tgt.dateInformed = (CASE WHEN (t.latestsubmittedDate AND t.oldpresent=0) IS NULL THEN DATE(NOW()) WHEN (tgt.dateInformed IS NULL AND t.oldpresent=0) THEN t.latestsubmittedDate ELSE tgt.dateInformed END)
+,tgt.dateModified = current_timestamp()
+,tgt.notes = (CASE WHEN ((tgt.notes IS NULL OR tgt.notes= ' ') and t.oldpresent=0) THEN "Closed by Supersession" WHEN (tgt.notes IS NOT NULL and t.oldpresent=0) THEN concat(tgt.notes,". Closed by Supersession") ELSE tgt.notes END)
+WHERE tgt.completedDate IS NULL
+and asm.stateId IN (2,3) 
+or ( t.lateststandardId is null and t.oldpresent=0)
+; #Superseded Assessment status is Pass/Fail
+
+
+
+#######################################################
+#Update Status for superseded assessments
+#######################################################
+UPDATE assessments tgt
+JOIN (
+		SELECT r.assessmentId, MAX(CASE WHEN finalSLAId IN (2,3) and present=0 THEN 3 ELSE 2 END) State
+		FROM assessments a
+		JOIN assessmentresults r on a.Id = r.assessmentId
+		where supersededById IS NOT NULL
+		GROUP BY r.assessmentId
+	) t
+    on t.assessmentId = tgt.Id
+SET stateId = State
+,tgt.dateModified = current_timestamp()
+WHERE stateId <> State
+;
+    
+#######################################################
+#Drop temporary tables
+#######################################################
+DROP temporary table tt_finaldataset1;
+DROP temporary table tt_oldAssessmentResults;
+DROP temporary table tt_latestAssessmentResults;
+DROP temporary table tt_assessmentswithmaxevaldate;
+DROP temporary table tt_assessmentswithmaxevaldateandsupercededId;
+
+end;
+
+create procedure usp_fix_superseded()
+BEGIN
+
+-- declare the program variables where we'll hold the values we're sending into the procedure;
+-- declare as many of them as there are input arguments to the second procedure,
+-- with appropriate data types.
+
+DECLARE val1 INT DEFAULT NULL;
+
+-- we need a boolean variable to tell us when the cursor is out of data
+
+DECLARE done TINYINT DEFAULT FALSE;
+
+-- declare a cursor to select the desired columns from the desired source table1
+-- the input argument (which you might or might not need) is used in this example for row selection
+
+DECLARE cursor1 -- cursor1 is an arbitrary label, an identifier for the cursor
+ CURSOR FOR
+select apiid from assessments 
+where supersededbyid is null
+group by apiid
+having count(apiid) > 1;
+
+-- this fancy spacing is of course not required; all of this could go on the same line.
+
+-- a cursor that runs out of data throws an exception; we need to catch this.
+-- when the NOT FOUND condition fires, "done" -- which defaults to FALSE -- will be set to true,
+-- and since this is a CONTINUE handler, execution continues with the next statement.   
+
+DECLARE CONTINUE HANDLER FOR NOT FOUND SET done = TRUE;
+
+-- open the cursor
+
+OPEN cursor1;
+
+my_loop: -- loops have to have an arbitrary label; it's used to leave the loop
+LOOP
+
+  -- read the values from the next row that is available in the cursor
+
+  FETCH NEXT FROM cursor1 INTO val1;
+
+  IF done THEN -- this will be true when we are out of rows to read, so we go to the statement after END LOOP.
+    LEAVE my_loop; 
+  ELSE -- val1 and val2 will be the next values from c1 and c2 in table t1, 
+       -- so now we call the procedure with them for this "row"
+    call usp_executeSupersessionByAPIID(val1);
+    -- maybe do more stuff here
+  END IF;
+END LOOP;
+
+-- execution continues here when LEAVE my_loop is encountered;
+-- you might have more things you want to do here
+
+-- the cursor is implicitly closed when it goes out of scope, or can be explicitly closed if desired
+
+CLOSE cursor1;
+
+END;
+
+create procedure usp_forceResultsTriggers()
+begin
+start transaction;
+update assessmentresults asr
+set
+	asr.isCompensated = asr.isCompensated;
+    
+commit;
+end;
+
+create procedure usp_multipleDuplicateSupersessionByApiId()
+BEGIN
+    -- Declare variables to store column values
+    DECLARE apiIdValue INT;
+    DECLARE supersededByIdValue INT;
+    DECLARE submittedDateValue DATE;
+    DECLARE duplicateCount INT;
+    -- Declare a variable to handle 'Not Found' condition
+    DECLARE done BOOLEAN DEFAULT FALSE;
+    -- Declare a cursor to iterate over the result set
+    DECLARE c_as CURSOR FOR
+        SELECT apiId, supersededById, submittedDate, COUNT(supersededById) as c
+        FROM assessments
+        GROUP BY supersededById
+        HAVING COUNT(supersededById) > 1
+        ORDER BY c DESC;
+
+    -- Open the cursor
+    OPEN c_as;
+    -- Start looping through the result set
+    duplicate_loop: LOOP
+        -- Fetch the values into variables
+        FETCH c_as INTO apiIdValue, supersededByIdValue, submittedDateValue, duplicateCount;
+        -- Check if there are no more rows to process
+        IF done THEN
+            LEAVE duplicate_loop;
+        END IF;
+        -- Debug print statements
+        SELECT CONCAT('Processing API ID: ', apiIdValue, ' - Duplicate Count: ', duplicateCount) AS DebugMessage;
+        -- Call the stored procedure for each apiId
+        CALL api_assessment.usp_executeDuplicateSupersessionByApiId(apiIdValue);
+    END LOOP;
+    -- Close the cursor
+    CLOSE c_as;
+END;
+

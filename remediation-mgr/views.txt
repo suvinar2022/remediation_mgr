@@ -1,0 +1,1516 @@
+create view vw_CertificationValidation as
+select `asm`.`id`                      AS `id`,
+       `ai`.`apiProxyPath`             AS `apiProxyPath`,
+       `ai`.`apiBasePath`              AS `apiBasePath`,
+       `ai`.`apiResourcePath`          AS `apiResourcePath`,
+       `ai`.`akmId`                    AS `APMId`,
+       cast(`asm`.`dateAdded` as date) AS `Date`,
+       `i`.`name`                      AS `Certification`,
+       `c1`.`name`                     AS `Manager`,
+       `c2`.`name`                     AS `POC`,
+       `asm`.`jiraId`                  AS `jiraId`,
+       `asm`.`buildID`                 AS `CRnumber`,
+       `asm`.`certificationID`         AS `CertId`
+from (((((`api_assessment`.`apiInventory` `ai` join `api_assessment`.`apis` `a`
+          on ((`ai`.`id` = `a`.`apiInventoryId`))) join `api_assessment`.`assessments` `asm`
+         on ((`a`.`id` = `asm`.`apiId`))) join `api_assessment`.`intakes` `i`
+        on ((`asm`.`intakeId` = `i`.`id`))) join `api_assessment`.`contacts` `c1`
+       on ((`c1`.`id` = `ai`.`managerOwnerId`))) join `api_assessment`.`contacts` `c2`
+      on ((`c2`.`id` = `ai`.`pointOfContactId`)))
+where ((`asm`.`id` is not null) and (`asm`.`stateId` in (2, 3)) and (`asm`.`intakeId` = 2) and
+       (`asm`.`supersededById` is null))
+order by `asm`.`id`;
+
+create view vw_agingsForRemediationTracking as
+select (select `api_assessment`.`contacts`.`name`
+        from `api_assessment`.`contacts`
+        where (`api_assessment`.`contacts`.`id` = `api`.`vpOwnerId`))                           AS `vpOwner`,
+       (select `api_assessment`.`apiorigins`.`name`
+        from `api_assessment`.`apiorigins`
+        where (`api_assessment`.`apiorigins`.`id` = `api`.`apiOriginId`))                       AS `apiOrigin`,
+       (select `api_assessment`.`remediationvalues`.`remediationValue`
+        from `api_assessment`.`remediationvalues`
+        where (`api_assessment`.`remediationvalues`.`id` = `exp`.`finalSLAId`))                 AS `finalSLA`,
+       (case
+            when ((`exp`.`completedDate` is null) and
+                  ((to_days((`exp`.`dateInformed` + interval `rv`.`daysToRemediate` day)) - to_days(now())) < 0))
+                then 'In violation'
+            when (`exp`.`completedDate` is null) then 'In progress'
+            else 'Complete' end)                                                                AS `state`,
+       (to_days((`exp`.`dateInformed` + interval `rv`.`daysToRemediate` day)) - to_days(now())) AS `daysLeft`
+from (((`api_assessment`.`assessmentresults` `exp` join `api_assessment`.`assessments` `asm`
+        on ((`asm`.`id` = `exp`.`assessmentId`))) join `api_assessment`.`apis` `api`
+       on ((`api`.`id` = `asm`.`apiId`))) join `api_assessment`.`remediationvalues` `rv`
+      on ((`rv`.`id` = `exp`.`finalSLAId`)))
+where (`asm`.`stateId` in (select `api_assessment`.`states`.`id`
+                           from `api_assessment`.`states`
+                           where ((`api_assessment`.`states`.`name` = 'Pass') or
+                                  (`api_assessment`.`states`.`name` = 'Fail'))) and (`asm`.`supersededById` is null) and
+       (`exp`.`finalSLAId` <> (select `api_assessment`.`remediationvalues`.`id`
+                               from `api_assessment`.`remediationvalues`
+                               where (`api_assessment`.`remediationvalues`.`id` = 7))));
+
+create view vw_apisByExposureType as
+select `ct`.`name`               AS `vpOwner`,
+       `apio`.`name`             AS `apiOrigin`,
+       `api`.`apiBasePath`       AS `apiFamily`,
+       `api`.`apiResourcePath`   AS `api`,
+       `rv`.`remediationValue`   AS `finalSLA`,
+       count(`asr`.`finalSLAId`) AS `issueCount`
+from (((((((`api_assessment`.`apis` `api` join `api_assessment`.`assessments` `asm`
+            on ((`api`.`id` = `asm`.`apiId`))) join `api_assessment`.`assessmentresults` `asr`
+           on ((`asm`.`id` = `asr`.`assessmentId`))) left join `api_assessment`.`remediationvalues` `rv`
+          on ((`rv`.`id` = `asr`.`finalSLAId`))) left join `api_assessment`.`securitystandards` `ss`
+         on ((`ss`.`id` = `asr`.`standardId`))) left join `api_assessment`.`apiorigins` `apio`
+        on ((`apio`.`id` = `api`.`apiOriginId`))) left join `api_assessment`.`contacts` `ct`
+       on (((`ct`.`id` = `api`.`vpOwnerId`) and (`ct`.`roleId` = (select `api_assessment`.`contactroles`.`id`
+                                                                  from `api_assessment`.`contactroles`
+                                                                  where (`api_assessment`.`contactroles`.`role` = 'vpOwner')))))) left join `api_assessment`.`states` `st`
+      on ((`st`.`id` = `asm`.`stateId`)))
+where ((`st`.`name` in ('Pass', 'Fail')) and (`asr`.`present` = 0) and (`ss`.`isAdvisory` = 0) and
+       (`asm`.`supersededById` is null) and (`asr`.`finalSLAId` is not null) and (`asr`.`completedDate` is null))
+group by `ct`.`name`, `apio`.`name`, `api`.`apiBasePath`, `api`.`apiResourcePath`, `rv`.`remediationValue`;
+
+create view vw_assessmentByCategorizationFramework as
+select `ct`.`name`                                                AS `Consumer`,
+       `cb`.`name`                                                AS `Consumption Breadth`,
+       `ds`.`name`                                                AS `Data Sensitivity`,
+       ((`ct`.`riskScore` + `cb`.`riskScore`) + `ds`.`riskScore`) AS `RiskScore`,
+       count(distinct `asm`.`id`)                                 AS `Count`
+from ((((((((`api_assessment`.`apis` `api` left join `api_assessment`.`assessments` `asm`
+             on ((`api`.`id` = `asm`.`apiId`))) left join `api_assessment`.`assessmentresults` `asr`
+            on ((`asm`.`id` = `asr`.`assessmentId`))) left join `api_assessment`.`apiInventory` `ai`
+           on ((`ai`.`id` = `api`.`apiInventoryId`))) join `api_assessment`.`consumertypes` `ct`
+          on ((`ct`.`id` = `ai`.`consumerTypeID`))) join `api_assessment`.`consumptionbreadths` `cb`
+         on ((`cb`.`id` = `ai`.`consumptionBreadthId`))) join `api_assessment`.`datasensitivities` `ds`
+        on ((`ds`.`id` = `ai`.`dataSensitivityId`))) join `api_assessment`.`securitystandards` `ss`
+       on ((`ss`.`id` = `asr`.`standardId`))) join `api_assessment`.`rasbands` `rb`
+      on (((`rb`.`lowerBound` <= ((`ct`.`riskScore` + `cb`.`riskScore`) + `ds`.`riskScore`)) and
+           (`rb`.`upperBound` >= ((`ct`.`riskScore` + `cb`.`riskScore`) + `ds`.`riskScore`)))))
+group by `ct`.`name`, `cb`.`name`, `ds`.`name`, ((`ct`.`riskScore` + `cb`.`riskScore`) + `ds`.`riskScore`)
+order by ((`ct`.`riskScore` + `cb`.`riskScore`) + `ds`.`riskScore`) desc;
+
+create view vw_assessmentCountByAPI as
+select `ct`.`name`             AS `vpOwner`,
+       `apio`.`name`           AS `apiOrigin`,
+       `api`.`apiBasePath`     AS `apiFamily`,
+       `api`.`apiResourcePath` AS `api`,
+       count(`asm`.`id`)       AS `assessmentCount`
+from (((`api_assessment`.`apis` `api` join `api_assessment`.`assessments` `asm`
+        on ((`asm`.`apiId` = `api`.`id`))) left join `api_assessment`.`contacts` `ct`
+       on (((`ct`.`id` = `api`.`vpOwnerId`) and (`ct`.`roleId` = (select `api_assessment`.`contactroles`.`id`
+                                                                  from `api_assessment`.`contactroles`
+                                                                  where (`api_assessment`.`contactroles`.`role` = 'vpOwner')))))) left join `api_assessment`.`apiorigins` `apio`
+      on ((`apio`.`id` = `api`.`apiOriginId`)))
+group by `ct`.`name`, `apio`.`name`, `api`.`apiBasePath`, `api`.`apiResourcePath`;
+
+create view vw_assessmentDetails as
+select `asm`.`id`               AS `id`,
+       `asm`.`apiId`            AS `apiId`,
+       `api`.`apiInventoryId`   AS `apiInventoryId`,
+       `assessor`.`name`        AS `assessor`,
+       `apio`.`name`            AS `APIOrigin`,
+       `api`.`apiProxyPath`     AS `apiProxyPath`,
+       `api`.`apiBasePath`      AS `apiBasePath`,
+       `api`.`apiResourcePath`  AS `apiResourcePath`,
+       `api`.`clearwaterURL`    AS `clearwaterURL`,
+       `api`.`proxyURL`         AS `proxyURL`,
+       `api`.`microserviceURL`  AS `microserviceURL`,
+       `api`.`artifactoryURL`   AS `artifactoryURL`,
+       `api`.`purposeOfAPI`     AS `purposeOfAPI`,
+       `vp`.`name`              AS `vpOwner`,
+       `dir`.`name`             AS `directorOwner`,
+       `man`.`name`             AS `managerOwner`,
+       `api`.`srManagerOwnerId` AS `srManagerOwnerId`,
+       `poc`.`name`             AS `pointOfContact`,
+       `api`.`knownConsumers`   AS `knownConsumers`,
+       `st`.`name`              AS `state`,
+       `ct`.`name`              AS `consumerType`,
+       `cb`.`name`              AS `consumptionBreadth`,
+       `ds`.`name`              AS `dataSensitivity`,
+       `asm`.`submittedDate`    AS `submittedDate`,
+       `asm`.`iteration`        AS `iteration`,
+       `asm`.`certificationID`  AS `certificationID`,
+       `asm`.`buildID`          AS `buildID`,
+       `intk`.`name`            AS `intake`,
+       `plt`.`name`             AS `platform`,
+       `asr`.`dateInformed`     AS `dateInformed`,
+       `asm`.`jiraId`           AS `jiraId`,
+       `env`.`envName`          AS `environment`,
+       `org`.`orgName`          AS `organization`
+from ((((((((((((((((((`api_assessment`.`apis` `api` join `api_assessment`.`assessments` `asm`
+                       on ((`api`.`id` = `asm`.`apiId`))) left join (select `api_assessment`.`assessmentresults`.`assessmentId`      AS `assessmentId`,
+                                                                            min(`api_assessment`.`assessmentresults`.`dateInformed`) AS `dateInformed`
+                                                                     from `api_assessment`.`assessmentresults`
+                                                                     group by `api_assessment`.`assessmentresults`.`assessmentId`) `asr`
+                      on ((`asr`.`assessmentId` = `asm`.`id`))) left join `api_assessment`.`apiInventory` `ai`
+                     on ((`ai`.`id` = `api`.`apiInventoryId`))) left join `api_assessment`.`consumertypes` `ct`
+                    on ((`ct`.`id` = `ai`.`consumerTypeID`))) left join `api_assessment`.`apiOrgEnvironments` `orgEnv`
+                   on ((`orgEnv`.`id` = `asm`.`orgEnvId`))) left join `api_assessment`.`environment` `env`
+                  on ((`env`.`id` = `orgEnv`.`environment`))) left join `api_assessment`.`organizations` `org`
+                 on ((`org`.`id` = `orgEnv`.`organization`))) left join `api_assessment`.`consumptionbreadths` `cb`
+                on ((`cb`.`id` = `ai`.`consumptionBreadthId`))) left join `api_assessment`.`datasensitivities` `ds`
+               on ((`ds`.`id` = `ai`.`dataSensitivityId`))) left join `api_assessment`.`apiorigins` `apio`
+              on ((`apio`.`id` = `api`.`apiOriginId`))) left join `api_assessment`.`contacts` `vp`
+             on (((`vp`.`id` = `api`.`vpOwnerId`) and (`vp`.`roleId` = (select `api_assessment`.`contactroles`.`id`
+                                                                        from `api_assessment`.`contactroles`
+                                                                        where (`api_assessment`.`contactroles`.`role` = 'vpOwner')))))) left join `api_assessment`.`contacts` `dir`
+            on (((`dir`.`id` = `api`.`directorOwnerId`) and
+                 (`dir`.`roleId` = (select `api_assessment`.`contactroles`.`id`
+                                    from `api_assessment`.`contactroles`
+                                    where (`api_assessment`.`contactroles`.`role` = 'directorOwner')))))) left join `api_assessment`.`contacts` `man`
+           on ((`man`.`id` = `api`.`managerOwnerId`))) left join `api_assessment`.`contacts` `poc`
+          on ((`poc`.`id` = `api`.`pointOfContactId`))) left join `api_assessment`.`intakes` `intk`
+         on ((`intk`.`id` = `asm`.`intakeId`))) left join `api_assessment`.`states` `st`
+        on ((`st`.`id` = `asm`.`stateId`))) left join `api_assessment`.`contacts` `assessor`
+       on (((`assessor`.`id` = `asm`.`assessorId`) and
+            `assessor`.`roleId` in (select `api_assessment`.`contactroles`.`id`
+                                    from `api_assessment`.`contactroles`
+                                    where (`api_assessment`.`contactroles`.`role` in ('assessor', 'reviewer')))))) left join `api_assessment`.`apiplatforms` `plt`
+      on ((`plt`.`id` = `api`.`apiPlatformId`)))
+where (`asm`.`supersededById` is null);
+
+create view vw_assessmentDetailsWithCriticalities as
+select `api_assessment`.`asmt`.`id`                 AS `id`,
+       `api_assessment`.`asmt`.`apiId`              AS `apiId`,
+       `api_assessment`.`asmt`.`apiInventoryId`     AS `apiInventoryId`,
+       `api_assessment`.`asmt`.`assessor`           AS `assessor`,
+       `api_assessment`.`asmt`.`APIOrigin`          AS `APIOrigin`,
+       `api_assessment`.`asmt`.`apiProxyPath`       AS `apiProxyPath`,
+       `api_assessment`.`asmt`.`apiBasePath`        AS `apiBasePath`,
+       `api_assessment`.`asmt`.`apiResourcePath`    AS `apiResourcePath`,
+       `api_assessment`.`asmt`.`clearwaterURL`      AS `clearwaterURL`,
+       `api_assessment`.`asmt`.`proxyURL`           AS `proxyURL`,
+       `api_assessment`.`asmt`.`microserviceURL`    AS `microserviceURL`,
+       `api_assessment`.`asmt`.`artifactoryURL`     AS `artifactoryURL`,
+       `api_assessment`.`asmt`.`purposeOfAPI`       AS `purposeOfAPI`,
+       `api_assessment`.`asmt`.`vpOwner`            AS `vpOwner`,
+       `api_assessment`.`asmt`.`directorOwner`      AS `directorOwner`,
+       `api_assessment`.`asmt`.`managerOwner`       AS `managerOwner`,
+       `api_assessment`.`asmt`.`srManagerOwnerId`   AS `srManagerOwnerId`,
+       `api_assessment`.`asmt`.`pointOfContact`     AS `pointOfContact`,
+       `api_assessment`.`asmt`.`knownConsumers`     AS `knownConsumers`,
+       `api_assessment`.`asmt`.`state`              AS `state`,
+       `api_assessment`.`asmt`.`consumerType`       AS `consumerType`,
+       `api_assessment`.`asmt`.`consumptionBreadth` AS `consumptionBreadth`,
+       `api_assessment`.`asmt`.`dataSensitivity`    AS `dataSensitivity`,
+       `api_assessment`.`asmt`.`submittedDate`      AS `submittedDate`,
+       `api_assessment`.`asmt`.`iteration`          AS `iteration`,
+       `api_assessment`.`asmt`.`certificationID`    AS `certificationID`,
+       `api_assessment`.`asmt`.`buildID`            AS `buildID`,
+       `api_assessment`.`asmt`.`intake`             AS `intake`,
+       `api_assessment`.`asmt`.`platform`           AS `platform`,
+       `api_assessment`.`asmt`.`dateInformed`       AS `dateInformed`,
+       `tbl`.`criticality`                          AS `criticality`
+from (`api_assessment`.`vw_assessmentDetails` `asmt` left join (select group_concat(distinct
+                                                                                    `api_assessment`.`vw_assessmentResultsDetails`.`criticality`
+                                                                                    separator ',')                                   AS `criticality`,
+                                                                       `api_assessment`.`vw_assessmentResultsDetails`.`assessmentId` AS `assessmentId`,
+                                                                       `api_assessment`.`vw_assessmentResultsDetails`.`inScope`      AS `inScope`
+                                                                from `api_assessment`.`vw_assessmentResultsDetails`
+                                                                group by `api_assessment`.`vw_assessmentResultsDetails`.`assessmentId`) `tbl`
+      on (((`tbl`.`assessmentId` = `api_assessment`.`asmt`.`id`) and (`tbl`.`inScope` = 1))));
+
+create view vw_assessmentDetails_PB_v2 as
+select `asm`.`id`                                                                                                   AS `asmtId`,
+       `i`.`name`                                                                                                   AS `Intake`,
+       (case when (`asr`.`compensatingcontrolId` is null) then 0 else 1 end)                                        AS `isCompensated`,
+       `asr`.`dateAdded`                                                                                            AS `dateAdded`,
+       `asr`.`dateModified`                                                                                         AS `dateModified`,
+       `asr`.`completedDate`                                                                                        AS `completedDate`,
+       `asr`.`dateInformed`                                                                                         AS `dateInformed`,
+       (case
+            when (`asr`.`completedDate` is null) then 'Open'
+            else 'Completed' end)                                                                                   AS `status`,
+       `asr`.`notes`                                                                                                AS `notes`,
+       `ss`.`securityPractice`                                                                                      AS `securityPractice`,
+       `ss`.`originalSecurityPractice`                                                                              AS `originalSecurityPractice`,
+       `ss`.`shortDescription`                                                                                      AS `shortDescription`,
+       `ss`.`devCenterURL`                                                                                          AS `devCenterURL`,
+       `a`.`apiProxyPath`                                                                                           AS `apiProxyPath`,
+       `a`.`apiBasePath`                                                                                            AS `apiBasePath`,
+       `a`.`apiResourcePath`                                                                                        AS `apiResourcePath`,
+       `c`.`email`                                                                                                  AS `email`,
+       `c`.`firstname`                                                                                              AS `firstname`,
+       `c`.`lastname`                                                                                               AS `lastname`,
+       (select `api_assessment`.`remediationvalues`.`remediationValue`
+        from `api_assessment`.`remediationvalues`
+        where (`api_assessment`.`remediationvalues`.`id` = `asr`.`finalSLAId`))                                     AS `severity`,
+       (select `api_assessment`.`remediationvalues`.`daysToRemediate`
+        from `api_assessment`.`remediationvalues`
+        where (`api_assessment`.`remediationvalues`.`id` = `asr`.`finalSLAId`))                                     AS `finalSLAInDays`,
+       `e`.`envName`                                                                                                AS `Environment`,
+       `asm`.`jiraId`                                                                                               AS `JiraTicket`,
+       `ai`.`akmId`                                                                                                 AS `akmId`,
+       `ai`.`akmName`                                                                                               AS `akmName`,
+       (case
+            when ((`ai`.`ProxyURL` is null) or (0 <> '')) then `a`.`proxyURL`
+            else convert(`ai`.`ProxyURL` using utf8mb4) end)                                                        AS `proxyURL`,
+       (case
+            when ((`ai`.`purposeOfAPI` is null) or (0 <> '')) then `a`.`purposeOfAPI`
+            else convert(`ai`.`purposeOfAPI` using utf8mb4) end)                                                    AS `purposeOfAPI`,
+       `ai`.`apiHTTPMethod`                                                                                         AS `apiHTTPMethod`,
+       `a`.`microserviceURL`                                                                                        AS `microserviceURL`,
+       `a`.`clearwaterURL`                                                                                          AS `clearwaterURL`,
+       (case
+            when (`ss`.`id` <= 174) then `md`.`requirement`
+            else `ss`.`requirement` end)                                                                            AS `modRequirement`,
+       (case
+            when (`md`.`criticality` = 13) then 'Critical'
+            when (`md`.`criticality` = 12) then 'High'
+            when (`ss`.`criticality` = 13) then 'Critical'
+            when (`ss`.`criticality` = 12)
+                then 'High' end)                                                                                    AS `modCriticality`,
+       (case
+            when (`ss`.`id` <= 174) then `md`.`devCenterURL`
+            else `ss`.`devCenterURL` end)                                                                           AS `modDevCenterURL`,
+       (case
+            when (`ss`.`id` <= 174) then `md`.`gitlabURL`
+            else `ss`.`gitlabURL` end)                                                                              AS `modGitlabURL`,
+       (case
+            when (`ss`.`id` <= 174) then `md`.`longDescription`
+            else `ss`.`longDescription` end)                                                                        AS `modLongDescription`,
+       (case
+            when (`ss`.`id` <= 174) then `md`.`originalSecurityPractice`
+            else `ss`.`originalSecurityPractice` end)                                                               AS `modOriginalSecurityPractice`,
+       (case
+            when (`ss`.`id` <= 174) then `md`.`shortDescription`
+            else `ss`.`shortDescription` end)                                                                       AS `modshortDescription`,
+       (case
+            when (`ss`.`id` <= 174) then `md`.`securityPractice`
+            else `ss`.`securityPractice` end)                                                                       AS `modSecurityPractice`
+from (((((((((((((((((((`api_assessment`.`assessments` `asm` join `api_assessment`.`assessmentresults` `asr`
+                        on ((`asm`.`id` = `asr`.`assessmentId`))) join `api_assessment`.`securitystandards` `ss`
+                       on ((`ss`.`id` = `asr`.`standardId`))) left join `api_assessment`.`securitystandards` `md`
+                      on ((`md`.`id` = `ss`.`leg_mod_ReqId`))) join `api_assessment`.`apis` `a`
+                     on ((`a`.`id` = `asm`.`apiId`))) join `api_assessment`.`apiInventory` `ai`
+                    on ((`ai`.`id` = `a`.`apiInventoryId`))) join `api_assessment`.`contacts` `c`
+                   on ((`c`.`id` = `asm`.`assessorId`))) left join `api_assessment`.`contacts` `csrv`
+                  on ((`csrv`.`id` = `ai`.`srVpOwnerId`))) left join `api_assessment`.`contacts` `csr_`
+                 on ((`csr_`.`id` = `csrv`.`vpId_director`))) left join `api_assessment`.`contacts` `cvpo`
+                on ((`cvpo`.`id` = `ai`.`vpOwnerId`))) left join `api_assessment`.`contacts` `cvp_`
+               on ((`cvp_`.`id` = `cvpo`.`vpId_director`))) left join `api_assessment`.`contacts` `cdir`
+              on ((`cdir`.`id` = `ai`.`directorOwnerId`))) left join `api_assessment`.`contacts` `cdi_`
+             on ((`cdi_`.`id` = `cdir`.`vpId_director`))) left join `api_assessment`.`contacts` `csrm`
+            on ((`csrm`.`id` = `ai`.`srManagerOwnerId`))) left join `api_assessment`.`contacts` `csrm_`
+           on ((`csrm_`.`id` = `csrm`.`vpId_director`))) left join `api_assessment`.`contacts` `cman`
+          on ((`cman`.`id` = `ai`.`managerOwnerId`))) left join `api_assessment`.`contacts` `cma_`
+         on ((`cma_`.`id` = `cman`.`vpId_director`))) join `api_assessment`.`intakes` `i`
+        on ((`i`.`id` = `asm`.`intakeId`))) left join `api_assessment`.`apiOrgEnvironments` `oe`
+       on ((`oe`.`id` = `asm`.`orgEnvId`))) left join `api_assessment`.`environment` `e`
+      on ((`e`.`id` = `oe`.`environment`)))
+where ((`asm`.`stateId` in (2, 3)) and (`asr`.`present` = 0) and (`ss`.`isAdvisory` = 0) and (`ss`.`inScope` = 1) and
+       (`a`.`apiPlatformId` <> 9));
+
+create view vw_assessmentDetails_PB_v2_p1 as
+select `asm`.`id`                                                                                                   AS `asmtId`,
+       `i`.`name`                                                                                                   AS `Intake`,
+       (case when (`asr`.`compensatingcontrolId` is null) then 0 else 1 end)                                        AS `isCompensated`,
+       `asr`.`dateAdded`                                                                                            AS `dateAdded`,
+       `asr`.`dateModified`                                                                                         AS `dateModified`,
+       `asr`.`completedDate`                                                                                        AS `completedDate`,
+       `asr`.`dateInformed`                                                                                         AS `dateInformed`,
+       (case
+            when (`asr`.`completedDate` is null) then 'Open'
+            else 'Completed' end)                                                                                   AS `status`,
+       `asr`.`notes`                                                                                                AS `notes`,
+       `ss`.`securityPractice`                                                                                      AS `securityPractice`,
+       `ss`.`originalSecurityPractice`                                                                              AS `originalSecurityPractice`,
+       `ss`.`shortDescription`                                                                                      AS `shortDescription`,
+       `ss`.`devCenterURL`                                                                                          AS `devCenterURL`,
+       `a`.`apiProxyPath`                                                                                           AS `apiProxyPath`,
+       `a`.`apiBasePath`                                                                                            AS `apiBasePath`,
+       `a`.`apiResourcePath`                                                                                        AS `apiResourcePath`,
+       `c`.`email`                                                                                                  AS `email`,
+       `c`.`firstname`                                                                                              AS `firstname`,
+       `c`.`lastname`                                                                                               AS `lastname`,
+       (select `api_assessment`.`remediationvalues`.`remediationValue`
+        from `api_assessment`.`remediationvalues`
+        where (`api_assessment`.`remediationvalues`.`id` = `asr`.`finalSLAId`))                                     AS `severity`,
+       (select `api_assessment`.`remediationvalues`.`daysToRemediate`
+        from `api_assessment`.`remediationvalues`
+        where (`api_assessment`.`remediationvalues`.`id` = `asr`.`finalSLAId`))                                     AS `finalSLAInDays`,
+       `e`.`envName`                                                                                                AS `Environment`,
+       `asm`.`jiraId`                                                                                               AS `JiraTicket`,
+       `ai`.`akmId`                                                                                                 AS `akmId`,
+       `ai`.`akmName`                                                                                               AS `akmName`,
+       (case
+            when ((`ai`.`ProxyURL` is null) or (0 <> '')) then `a`.`proxyURL`
+            else convert(`ai`.`ProxyURL` using utf8mb4) end)                                                        AS `proxyURL`,
+       (case
+            when ((`ai`.`purposeOfAPI` is null) or (0 <> '')) then `a`.`purposeOfAPI`
+            else convert(`ai`.`purposeOfAPI` using utf8mb4) end)                                                    AS `purposeOfAPI`,
+       `ai`.`apiHTTPMethod`                                                                                         AS `apiHTTPMethod`,
+       `a`.`microserviceURL`                                                                                        AS `microserviceURL`,
+       `a`.`clearwaterURL`                                                                                          AS `clearwaterURL`,
+       (case
+            when (`ss`.`id` <= 174) then `md`.`requirement`
+            else `ss`.`requirement` end)                                                                            AS `modRequirement`,
+       (case
+            when (`md`.`criticality` = 13) then 'Critical'
+            when (`md`.`criticality` = 12) then 'High'
+            when (`ss`.`criticality` = 13) then 'Critical'
+            when (`ss`.`criticality` = 12)
+                then 'High' end)                                                                                    AS `modCriticality`,
+       (case
+            when (`ss`.`id` <= 174) then `md`.`devCenterURL`
+            else `ss`.`devCenterURL` end)                                                                           AS `modDevCenterURL`,
+       (case
+            when (`ss`.`id` <= 174) then `md`.`gitlabURL`
+            else `ss`.`gitlabURL` end)                                                                              AS `modGitlabURL`,
+       (case
+            when (`ss`.`id` <= 174) then `md`.`longDescription`
+            else `ss`.`longDescription` end)                                                                        AS `modLongDescription`,
+       (case
+            when (`ss`.`id` <= 174) then `md`.`originalSecurityPractice`
+            else `ss`.`originalSecurityPractice` end)                                                               AS `modOriginalSecurityPractice`,
+       (case
+            when (`ss`.`id` <= 174) then `md`.`shortDescription`
+            else `ss`.`shortDescription` end)                                                                       AS `modshortDescription`,
+       (case
+            when (`ss`.`id` <= 174) then `md`.`securityPractice`
+            else `ss`.`securityPractice` end)                                                                       AS `modSecurityPractice`
+from (((((((((((((((((((`api_assessment`.`assessments` `asm` join `api_assessment`.`assessmentresults` `asr`
+                        on ((`asm`.`id` = `asr`.`assessmentId`))) join `api_assessment`.`securitystandards` `ss`
+                       on ((`ss`.`id` = `asr`.`standardId`))) left join `api_assessment`.`securitystandards` `md`
+                      on ((`md`.`id` = `ss`.`leg_mod_ReqId`))) join `api_assessment`.`apis` `a`
+                     on ((`a`.`id` = `asm`.`apiId`))) join `api_assessment`.`apiInventory` `ai`
+                    on ((`ai`.`id` = `a`.`apiInventoryId`))) join `api_assessment`.`contacts` `c`
+                   on ((`c`.`id` = `asm`.`assessorId`))) left join `api_assessment`.`contacts` `csrv`
+                  on ((`csrv`.`id` = `ai`.`srVpOwnerId`))) left join `api_assessment`.`contacts` `csr_`
+                 on ((`csr_`.`id` = `csrv`.`vpId_director`))) left join `api_assessment`.`contacts` `cvpo`
+                on ((`cvpo`.`id` = `ai`.`vpOwnerId`))) left join `api_assessment`.`contacts` `cvp_`
+               on ((`cvp_`.`id` = `cvpo`.`vpId_director`))) left join `api_assessment`.`contacts` `cdir`
+              on ((`cdir`.`id` = `ai`.`directorOwnerId`))) left join `api_assessment`.`contacts` `cdi_`
+             on ((`cdi_`.`id` = `cdir`.`vpId_director`))) left join `api_assessment`.`contacts` `csrm`
+            on ((`csrm`.`id` = `ai`.`srManagerOwnerId`))) left join `api_assessment`.`contacts` `csrm_`
+           on ((`csrm_`.`id` = `csrm`.`vpId_director`))) left join `api_assessment`.`contacts` `cman`
+          on ((`cman`.`id` = `ai`.`managerOwnerId`))) left join `api_assessment`.`contacts` `cma_`
+         on ((`cma_`.`id` = `cman`.`vpId_director`))) join `api_assessment`.`intakes` `i`
+        on ((`i`.`id` = `asm`.`intakeId`))) left join `api_assessment`.`apiOrgEnvironments` `oe`
+       on ((`oe`.`id` = `asm`.`orgEnvId`))) left join `api_assessment`.`environment` `e`
+      on ((`e`.`id` = `oe`.`environment`)))
+where ((`asm`.`stateId` in (2, 3)) and (`asr`.`present` = 1) and (`ss`.`isAdvisory` = 0) and (`ss`.`inScope` = 1) and
+       (`a`.`apiPlatformId` <> 9))
+order by `asmtId` desc
+limit 5000;
+
+create view vw_assessmentResultsDetails as
+select `asr`.`id`                                                            AS `id`,
+       `asr`.`assessmentId`                                                  AS `assessmentId`,
+       `asr`.`standardId`                                                    AS `standardId`,
+       `ss`.`originalSecurityPractice`                                       AS `originalSecurityPractice`,
+       `ss`.`isAdvisory`                                                     AS `isAdvisory`,
+       `rv0`.`remediationValue`                                              AS `SLA`,
+       `rv`.`remediationValue`                                               AS `finalSLA`,
+       `rv`.`daysToRemediate`                                                AS `daysToRemediate`,
+       `rv1`.`remediationValue`                                              AS `compSLA`,
+       `asr`.`present`                                                       AS `present`,
+       `asr`.`notes`                                                         AS `assessmentresultnotes`,
+       (case when (`asr`.`compensatingcontrolId` is null) then 0 else 1 end) AS `isCompensated`,
+       `asr`.`completedDate`                                                 AS `completedDate`,
+       `cc`.`shortDescription`                                               AS `compensatingControls`,
+       `asr`.`dateInformed`                                                  AS `dateInformed`,
+       `asr`.`remediationStatusId`                                           AS `remediationStatusId`,
+       `rs`.`status`                                                         AS `remediationStatus`,
+       `ss`.`inScope`                                                        AS `inScope`,
+       `ss`.`criticality`                                                    AS `criticality`
+from ((((((`api_assessment`.`assessmentresults` `asr` join `api_assessment`.`securitystandards` `ss`
+           on ((`ss`.`id` = `asr`.`standardId`))) left join `api_assessment`.`compensatingcontrols` `cc`
+          on ((`cc`.`id` = `asr`.`compensatingcontrolId`))) left join `api_assessment`.`remediationvalues` `rv0`
+         on ((`rv0`.`id` = `asr`.`initialSLAId`))) left join `api_assessment`.`remediationvalues` `rv1`
+        on ((`rv1`.`id` = `asr`.`compensatedSLAId`))) left join `api_assessment`.`remediationvalues` `rv`
+       on ((`rv`.`id` = `asr`.`finalSLAId`))) left join `api_assessment`.`remediationStatus` `rs`
+      on ((`rs`.`id` = `asr`.`remediationStatusId`)));
+
+create view vw_assessmentWithInventory as
+select `asm`.`id`              AS `assessmentId`,
+       `asm`.`apiId`           AS `apiId`,
+       `api`.`apiInventoryId`  AS `apiInventoryId`,
+       `assessor`.`name`       AS `assessor`,
+       `apio`.`name`           AS `APIOrigin`,
+       `inv`.`apiProxyPath`    AS `apiProxyPath`,
+       `inv`.`apiBasePath`     AS `apiBasePath`,
+       `inv`.`apiResourcePath` AS `apiResourcePath`,
+       `st`.`name`             AS `state`,
+       `ct`.`name`             AS `consumerType`,
+       `cb`.`name`             AS `consumptionBreadth`,
+       `ds`.`name`             AS `dataSensitivity`,
+       `asm`.`certificationID` AS `certificationID`,
+       `intk`.`name`           AS `intake`,
+       `plt`.`name`            AS `platform`
+from ((((((((((`api_assessment`.`apis` `api` join `api_assessment`.`assessments` `asm`
+               on ((`api`.`id` = `asm`.`apiId`))) left join `api_assessment`.`apiInventory` `inv`
+              on ((`inv`.`id` = `api`.`apiInventoryId`))) left join `api_assessment`.`consumertypes` `ct`
+             on ((`ct`.`id` = `inv`.`consumerTypeID`))) left join `api_assessment`.`consumptionbreadths` `cb`
+            on ((`cb`.`id` = `inv`.`consumptionBreadthId`))) left join `api_assessment`.`datasensitivities` `ds`
+           on ((`ds`.`id` = `inv`.`dataSensitivityId`))) left join `api_assessment`.`apiorigins` `apio`
+          on ((`apio`.`id` = `api`.`apiOriginId`))) left join `api_assessment`.`intakes` `intk`
+         on ((`intk`.`id` = `asm`.`intakeId`))) left join `api_assessment`.`states` `st`
+        on ((`st`.`id` = `asm`.`stateId`))) left join `api_assessment`.`contacts` `assessor`
+       on (((`assessor`.`id` = `asm`.`assessorId`) and
+            `assessor`.`roleId` in (select `api_assessment`.`contactroles`.`id`
+                                    from `api_assessment`.`contactroles`
+                                    where (`api_assessment`.`contactroles`.`role` in ('assessor', 'reviewer')))))) left join `api_assessment`.`apiplatforms` `plt`
+      on ((`plt`.`id` = `api`.`apiPlatformId`)))
+where ((`asm`.`supersededById` is null) and (`asm`.`stateId` in (2, 3)))
+order by `asm`.`id`;
+
+create view vw_assessmentfailuresByDate as
+select `intk`.`name`              AS `intake`,
+       `apio`.`name`              AS `apiOrigin`,
+       `ct`.`name`                AS `vpOwner`,
+       `asm`.`submittedDate`      AS `submittedDate`,
+       count(distinct `asm`.`id`) AS `outcomeCount`
+from ((((((`api_assessment`.`apis` `api` left join `api_assessment`.`assessments` `asm`
+           on ((`api`.`id` = `asm`.`apiId`))) left join `api_assessment`.`assessmentresults` `asr`
+          on ((`asr`.`assessmentId` = `asm`.`id`))) left join `api_assessment`.`intakes` `intk`
+         on ((`intk`.`id` = `asm`.`intakeId`))) left join `api_assessment`.`apiorigins` `apio`
+        on ((`apio`.`id` = `api`.`apiOriginId`))) left join `api_assessment`.`states` `st`
+       on ((`st`.`id` = `asm`.`stateId`))) left join `api_assessment`.`contacts` `ct`
+      on (((`ct`.`id` = `api`.`vpOwnerId`) and (`ct`.`roleId` = (select `api_assessment`.`contactroles`.`id`
+                                                                 from `api_assessment`.`contactroles`
+                                                                 where (`api_assessment`.`contactroles`.`role` = 'vpOwner'))))))
+where ((`st`.`name` = 'Fail') and (`asr`.`finalSLAId` in (2, 3)) and (`asr`.`completedDate` is not null))
+group by `intk`.`name`, `apio`.`name`, `ct`.`name`, `asm`.`submittedDate`;
+
+create view vw_assessmentsByRisk as
+select `rb`.`name`                                                AS `riskMap`,
+       `ct`.`name`                                                AS `Consumer`,
+       `cb`.`name`                                                AS `Consumption Breadth`,
+       `ds`.`name`                                                AS `Data Sensitivity`,
+       ((`ct`.`riskScore` + `cb`.`riskScore`) + `ds`.`riskScore`) AS `RiskScore`,
+       `apio`.`name`                                              AS `apiOrigin`,
+       count(distinct `asm`.`id`)                                 AS `count`
+from ((((((((((`api_assessment`.`apis` `api` left join `api_assessment`.`assessments` `asm`
+               on ((`api`.`id` = `asm`.`apiId`))) left join `api_assessment`.`assessmentresults` `asr`
+              on ((`asm`.`id` = `asr`.`assessmentId`))) left join `api_assessment`.`apiorigins` `apio`
+             on ((`apio`.`id` = `api`.`apiOriginId`))) join `api_assessment`.`apiInventory` `ai`
+            on ((`ai`.`id` = `api`.`apiInventoryId`))) join `api_assessment`.`consumertypes` `ct`
+           on ((`ct`.`id` = `ai`.`consumerTypeID`))) join `api_assessment`.`consumptionbreadths` `cb`
+          on ((`cb`.`id` = `ai`.`consumptionBreadthId`))) join `api_assessment`.`datasensitivities` `ds`
+         on ((`ds`.`id` = `ai`.`dataSensitivityId`))) join `api_assessment`.`securitystandards` `ss`
+        on ((`ss`.`id` = `asr`.`standardId`))) join `api_assessment`.`rasbands` `rb`
+       on (((`rb`.`lowerBound` <= ((`ct`.`riskScore` + `cb`.`riskScore`) + `ds`.`riskScore`)) and (`rb`.`upperBound` >=
+                                                                                                   ((`ct`.`riskScore` + `cb`.`riskScore`) + `ds`.`riskScore`))))) join `api_assessment`.`riskmappings` `rkm`
+      on (((`rb`.`id` = `rkm`.`rasBandId`) and (`ss`.`criticality` = `rkm`.`criticality`))))
+where (`asm`.`supersededById` is null)
+group by `rb`.`name`, `ct`.`name`, `cb`.`name`, `ds`.`name`, `apio`.`name`,
+         ((`ct`.`riskScore` + `cb`.`riskScore`) + `ds`.`riskScore`)
+order by `rb`.`id` desc;
+
+create view vw_assessmentworklog as
+select `api_assessment`.`apis`.`id`                                                            AS `apiId`,
+       `api_assessment`.`assessments`.`id`                                                     AS `assessmentId`,
+       `api_assessment`.`intakes`.`name`                                                       AS `name`,
+       (select `api_assessment`.`states`.`name`
+        from `api_assessment`.`states`
+        where (`api_assessment`.`states`.`id` = `api_assessment`.`assessments`.`stateId`))     AS `state`,
+       `api_assessment`.`assessments`.`submittedDate`                                          AS `submittedDate`,
+       `api_assessment`.`apis`.`apiProxyPath`                                                  AS `apiProxyPath`,
+       `api_assessment`.`apis`.`apiBasePath`                                                   AS `apiBasePath`,
+       `api_assessment`.`apis`.`apiResourcePath`                                               AS `apiResourcePath`,
+       (select `api_assessment`.`contacts`.`name`
+        from `api_assessment`.`contacts`
+        where (`api_assessment`.`apis`.`pointOfContactId` = `api_assessment`.`contacts`.`id`)) AS `pointOfContact`
+from ((`api_assessment`.`apis` join `api_assessment`.`assessments`
+       on ((`api_assessment`.`assessments`.`apiId` = `api_assessment`.`apis`.`id`))) join `api_assessment`.`intakes`
+      on ((`api_assessment`.`intakes`.`id` = `api_assessment`.`assessments`.`intakeId`)))
+where ((`api_assessment`.`assessments`.`stateId` in (1, 4)) and
+       (`api_assessment`.`assessments`.`supersededById` is null));
+
+create view vw_certificationfailuresByDate as
+select `intk`.`name`              AS `intake`,
+       `apio`.`name`              AS `apiOrigin`,
+       `ct`.`name`                AS `vpOwner`,
+       `asm`.`submittedDate`      AS `submittedDate`,
+       count(distinct `asm`.`id`) AS `outcomeCount`
+from ((((((`api_assessment`.`apis` `api` left join `api_assessment`.`assessments` `asm`
+           on ((`api`.`id` = `asm`.`apiId`))) left join `api_assessment`.`assessmentresults` `asr`
+          on ((`asr`.`assessmentId` = `asm`.`id`))) left join `api_assessment`.`intakes` `intk`
+         on ((`intk`.`id` = `asm`.`intakeId`))) left join `api_assessment`.`apiorigins` `apio`
+        on ((`apio`.`id` = `api`.`apiOriginId`))) left join `api_assessment`.`states` `st`
+       on ((`st`.`id` = `asm`.`stateId`))) left join `api_assessment`.`contacts` `ct`
+      on (((`ct`.`id` = `api`.`vpOwnerId`) and (`ct`.`roleId` = (select `api_assessment`.`contactroles`.`id`
+                                                                 from `api_assessment`.`contactroles`
+                                                                 where (`api_assessment`.`contactroles`.`role` = 'vpOwner'))))))
+where ((`st`.`name` = 'Fail') and (`intk`.`name` = 'Certification'))
+group by `intk`.`name`, `apio`.`name`, `ct`.`name`, `asm`.`submittedDate`;
+
+create view vw_compensatingControls as
+select `api_assessment`.`compensatingcontrols`.`id`               AS `id`,
+       `api_assessment`.`compensatingcontrols`.`standardId`       AS `standardId`,
+       `api_assessment`.`compensatingcontrols`.`shortDescription` AS `shortDescription`,
+       `api_assessment`.`compensatingcontrols`.`longDescription`  AS `longDescription`
+from `api_assessment`.`compensatingcontrols`;
+
+create view vw_exceptionsByFamily as
+select `api`.`vpOwnerId`          AS `vpOwnerId`,
+       `apio`.`name`              AS `apiOrigin`,
+       `api`.`apiBasePath`        AS `apiBasePath`,
+       count(`api`.`apiBasePath`) AS `exceptionCount`
+from ((((`api_assessment`.`apis` `api` join `api_assessment`.`assessments` `asm`
+         on ((`api`.`id` = `asm`.`apiId`))) join `api_assessment`.`assessmentresults` `asr`
+        on ((`asm`.`id` = `asr`.`assessmentId`))) left join `api_assessment`.`apiorigins` `apio`
+       on ((`apio`.`id` = `api`.`apiOriginId`))) left join `api_assessment`.`states` `st`
+      on ((`st`.`id` = `asm`.`stateId`)))
+where ((`asr`.`finalSLAId` is not null) and
+       ((`asr`.`compensatedSLAId` is not null) or (`asr`.`finalSLAId` <> coalesce(`asr`.`compensatedSLAId`, -(1)))) and
+       (`st`.`name` in ('Pass', 'Fail')) and (`asm`.`supersededById` is null) and (`asr`.`present` = 0))
+group by `api`.`vpOwnerId`, `apio`.`name`, `api`.`apiBasePath`;
+
+create view vw_exceptionsByRValueAndPractice as
+select `ct`.`name`             AS `vpOwner`,
+       `apio`.`name`           AS `apiOrigin`,
+       `rv`.`remediationValue` AS `finalSLA`,
+       `ss`.`securityPractice` AS `securityPractice`,
+       count(0)                AS `exceptionCount`
+from (((((((`api_assessment`.`apis` `api` join `api_assessment`.`assessments` `asm`
+            on ((`api`.`id` = `asm`.`apiId`))) join `api_assessment`.`assessmentresults` `asr`
+           on ((`asm`.`id` = `asr`.`assessmentId`))) join `api_assessment`.`securitystandards` `ss`
+          on ((`ss`.`id` = `asr`.`standardId`))) left join `api_assessment`.`states` `st`
+         on ((`st`.`id` = `asm`.`stateId`))) left join `api_assessment`.`apiorigins` `apio`
+        on ((`apio`.`id` = `api`.`apiOriginId`))) join `api_assessment`.`remediationvalues` `rv`
+       on ((`rv`.`id` = `asr`.`finalSLAId`))) left join `api_assessment`.`contacts` `ct`
+      on (((`ct`.`id` = `api`.`vpOwnerId`) and (`ct`.`roleId` = (select `api_assessment`.`contactroles`.`id`
+                                                                 from `api_assessment`.`contactroles`
+                                                                 where (`api_assessment`.`contactroles`.`role` = 'vpOwner'))))))
+where (((`asr`.`compensatedSLAId` is not null) or (`asr`.`finalSLAId` <> `asr`.`compensatedSLAId`)) and
+       (`st`.`name` in ('Pass', 'Fail')) and (`asm`.`supersededById` is null) and (`asr`.`present` = 0) and
+       (`ss`.`isAdvisory` = 0))
+group by `ct`.`name`, `apio`.`name`, `rv`.`remediationValue`, `ss`.`securityPractice`;
+
+create view vw_exceptionsByRemediationValue as
+select `ct`.`name`             AS `vpOwner`,
+       `apio`.`name`           AS `apiOrigin`,
+       `rv`.`remediationValue` AS `finalSLA`,
+       count(0)                AS `exceptionCount`
+from ((((((`api_assessment`.`apis` `api` join `api_assessment`.`assessments` `asm`
+           on ((`api`.`id` = `asm`.`apiId`))) join `api_assessment`.`assessmentresults` `asr`
+          on ((`asm`.`id` = `asr`.`assessmentId`))) left join `api_assessment`.`apiorigins` `apio`
+         on ((`apio`.`id` = `api`.`apiOriginId`))) left join `api_assessment`.`contacts` `ct`
+        on (((`ct`.`id` = `api`.`vpOwnerId`) and (`ct`.`roleId` = (select `api_assessment`.`contactroles`.`id`
+                                                                   from `api_assessment`.`contactroles`
+                                                                   where (`api_assessment`.`contactroles`.`role` = 'vpOwner')))))) left join `api_assessment`.`states` `st`
+       on ((`st`.`id` = `asm`.`stateId`))) join `api_assessment`.`remediationvalues` `rv`
+      on ((`rv`.`id` = `asr`.`finalSLAId`)))
+where (((`asr`.`compensatedSLAId` is not null) or (`asr`.`finalSLAId` <> `asr`.`compensatedSLAId`)) and
+       (`st`.`name` in ('Pass', 'Fail')) and (`asm`.`supersededById` is null) and (`asr`.`present` = 0))
+group by `ct`.`name`, `apio`.`name`, `rv`.`remediationValue`;
+
+create view vw_exposureAging as
+select `api`.`id`                                                                               AS `apiId`,
+       (select `api_assessment`.`apiInventory`.`akmId`
+        from `api_assessment`.`apiInventory`
+        where (`api_assessment`.`apiInventory`.`id` = `api`.`apiInventoryId`))                  AS `AKMid`,
+       `asm`.`id`                                                                               AS `evalId`,
+       `exp`.`id`                                                                               AS `resultId`,
+       (select `api_assessment`.`contacts`.`name`
+        from `api_assessment`.`contacts`
+        where (`api_assessment`.`contacts`.`id` = `api`.`srVpOwnerId`))                         AS `srVpOwner`,
+       (select `api_assessment`.`contacts`.`name`
+        from `api_assessment`.`contacts`
+        where (`api_assessment`.`contacts`.`id` = `api`.`vpOwnerId`))                           AS `vpOwner`,
+       (select `api_assessment`.`contacts`.`name`
+        from `api_assessment`.`contacts`
+        where (`api_assessment`.`contacts`.`id` = `api`.`directorOwnerId`))                     AS `directorOwner`,
+       (select `api_assessment`.`contacts`.`name`
+        from `api_assessment`.`contacts`
+        where (`api_assessment`.`contacts`.`id` = `api`.`srManagerOwnerId`))                    AS `SrManager`,
+       (select `api_assessment`.`contacts`.`name`
+        from `api_assessment`.`contacts`
+        where (`api_assessment`.`contacts`.`id` = `api`.`managerOwnerId`))                      AS `Manager`,
+       `poc`.`name`                                                                             AS `pointOfContact`,
+       `intk`.`name`                                                                            AS `intake`,
+       `apio`.`name`                                                                            AS `apiOrigin`,
+       `api`.`apiProxyPath`                                                                     AS `apiProxyPath`,
+       `api`.`apiBasePath`                                                                      AS `apiFamily`,
+       `api`.`apiResourcePath`                                                                  AS `apiPath`,
+       `api`.`microserviceURL`                                                                  AS `GitlabURL`,
+       `exp`.`standardId`                                                                       AS `issueId`,
+       `exp`.`notes`                                                                            AS `EvalComments`,
+       (case when (`exp`.`compensatingcontrolId` is null) then 0 else 1 end)                    AS `isCompensated`,
+       (select `api_assessment`.`remediationvalues`.`remediationValue`
+        from `api_assessment`.`remediationvalues`
+        where (`api_assessment`.`remediationvalues`.`id` = `rkm`.`remediationValueId`))         AS `originalSla`,
+       (case
+            when `exp`.`compensatingcontrolId` then (select `api_assessment`.`remediationvalues`.`remediationValue`
+                                                     from `api_assessment`.`remediationvalues`
+                                                     where (`api_assessment`.`remediationvalues`.`id` = `exp`.`compensatedSLAId`))
+            else NULL end)                                                                      AS `compSla`,
+       (select `api_assessment`.`remediationvalues`.`remediationValue`
+        from `api_assessment`.`remediationvalues`
+        where (`api_assessment`.`remediationvalues`.`id` = `exp`.`finalSLAId`))                 AS `finalSla`,
+       (select `api_assessment`.`states`.`name`
+        from `api_assessment`.`states`
+        where (`api_assessment`.`states`.`id` = `asm`.`stateId`))                               AS `pfr`,
+       `exp`.`dateInformed`                                                                     AS `dateInformed`,
+       `exp`.`completedDate`                                                                    AS `completedDate`,
+       (`exp`.`dateInformed` + interval `rv`.`daysToRemediate` day)                             AS `targetDate`,
+       (case when (`exp`.`completedDate` is null) then 'No' else 'Yes' end)                     AS `isRemediated`,
+       (to_days((`exp`.`dateInformed` + interval `rv`.`daysToRemediate` day)) - to_days(now())) AS `daysLeft`,
+       (case
+            when ((to_days((`exp`.`dateInformed` + interval `rv`.`daysToRemediate` day)) - to_days(now())) > 90)
+                then '>90'
+            when ((to_days((`exp`.`dateInformed` + interval `rv`.`daysToRemediate` day)) - to_days(now())) > 60)
+                then '61-90'
+            when ((to_days((`exp`.`dateInformed` + interval `rv`.`daysToRemediate` day)) - to_days(now())) > 60)
+                then '61-90'
+            when ((to_days((`exp`.`dateInformed` + interval `rv`.`daysToRemediate` day)) - to_days(now())) > 30)
+                then '31-60'
+            when ((to_days((`exp`.`dateInformed` + interval `rv`.`daysToRemediate` day)) - to_days(now())) > 20)
+                then '21-30'
+            when ((to_days((`exp`.`dateInformed` + interval `rv`.`daysToRemediate` day)) - to_days(now())) > 15)
+                then '16-20'
+            when ((to_days((`exp`.`dateInformed` + interval `rv`.`daysToRemediate` day)) - to_days(now())) > 10)
+                then '11-15'
+            when ((to_days((`exp`.`dateInformed` + interval `rv`.`daysToRemediate` day)) - to_days(now())) > 5)
+                then '6-10'
+            when ((to_days((`exp`.`dateInformed` + interval `rv`.`daysToRemediate` day)) - to_days(now())) = 5) then '5'
+            when ((to_days((`exp`.`dateInformed` + interval `rv`.`daysToRemediate` day)) - to_days(now())) = 4) then '4'
+            when ((to_days((`exp`.`dateInformed` + interval `rv`.`daysToRemediate` day)) - to_days(now())) = 3) then '3'
+            when ((to_days((`exp`.`dateInformed` + interval `rv`.`daysToRemediate` day)) - to_days(now())) = 2) then '2'
+            when ((to_days((`exp`.`dateInformed` + interval `rv`.`daysToRemediate` day)) - to_days(now())) = 1) then '1'
+            else 'Overdue' end)                                                                 AS `aging`,
+       (case
+            when ((`exp`.`completedDate` is null) and
+                  ((to_days((`exp`.`dateInformed` + interval `rv`.`daysToRemediate` day)) - to_days(now())) < 0))
+                then 'In violation'
+            when (`exp`.`completedDate` is null) then 'In progress'
+            else 'Complete' end)                                                                AS `state`,
+       (select `api_assessment`.`remediationStatus`.`status`
+        from `api_assessment`.`remediationStatus`
+        where (`exp`.`remediationStatusId` = `api_assessment`.`remediationStatus`.`id`))        AS `RemediationStatus`,
+       `ss`.`originalSecurityPractice`                                                          AS `ReqNo`,
+       `ss`.`securityPractice`                                                                  AS `securityPractice`,
+       `ss`.`requirement`                                                                       AS `requirement`,
+       `ss`.`shortDescription`                                                                  AS `shortDescription`,
+       `ss`.`longDescription`                                                                   AS `longDescription`
+from (((((((((((`api_assessment`.`assessmentresults` `exp` join (select `asm`.`id`                                                 AS `id`,
+                                                                        ((`ct`.`riskScore` + `cb`.`riskScore`) + `ds`.`riskScore`) AS `riskScore`
+                                                                 from (((((`api_assessment`.`assessments` `asm` join `api_assessment`.`apis` `a`
+                                                                           on ((`a`.`id` = `asm`.`apiId`))) join `api_assessment`.`apiInventory` `apiInv`
+                                                                          on ((`apiInv`.`id` = `a`.`apiInventoryId`))) join `api_assessment`.`consumertypes` `ct`
+                                                                         on ((`ct`.`id` = `apiInv`.`consumerTypeID`))) join `api_assessment`.`consumptionbreadths` `cb`
+                                                                        on ((`cb`.`id` = `apiInv`.`consumptionBreadthId`))) join `api_assessment`.`datasensitivities` `ds`
+                                                                       on ((`ds`.`id` = `apiInv`.`dataSensitivityId`)))) `riskscores`
+                on ((`riskscores`.`id` = `exp`.`assessmentId`))) join `api_assessment`.`securitystandards` `ss`
+               on ((`ss`.`id` = `exp`.`standardId`))) join `api_assessment`.`rasbands` `rb`
+              on (((`rb`.`lowerBound` <= `riskscores`.`riskScore`) and
+                   (`rb`.`upperBound` >= `riskscores`.`riskScore`)))) join `api_assessment`.`riskmappings` `rkm`
+             on (((`rb`.`id` = `rkm`.`rasBandId`) and
+                  (`ss`.`criticality` = `rkm`.`criticality`)))) join `api_assessment`.`assessments` `asm`
+            on ((`exp`.`assessmentId` = `asm`.`id`))) join `api_assessment`.`apis` `api`
+           on ((`api`.`id` = `asm`.`apiId`))) join `api_assessment`.`remediationvalues` `rv`
+          on ((`rv`.`id` = `exp`.`finalSLAId`))) left join `api_assessment`.`intakes` `intk`
+         on ((`intk`.`id` = `asm`.`intakeId`))) left join `api_assessment`.`apiorigins` `apio`
+        on ((`apio`.`id` = `api`.`apiOriginId`))) left join `api_assessment`.`contacts` `poc`
+       on ((`poc`.`id` = `api`.`pointOfContactId`))) left join `api_assessment`.`states` `st`
+      on ((`asm`.`stateId` = `st`.`id`)))
+where ((`st`.`name` in ('Pass', 'Fail')) and (`ss`.`isAdvisory` = 0) and (`ss`.`leg_mod_ReqId` is not null) and
+       (`asm`.`supersededById` is null) and (`exp`.`finalSLAId` <> (select `api_assessment`.`remediationvalues`.`id`
+                                                                    from `api_assessment`.`remediationvalues`
+                                                                    where (`api_assessment`.`remediationvalues`.`id` = 7))))
+order by `api`.`vpOwnerId`,
+         (case
+              when ((to_days((`exp`.`dateInformed` + interval `rv`.`daysToRemediate` day)) - to_days(now())) > 90)
+                  then '>90'
+              when ((to_days((`exp`.`dateInformed` + interval `rv`.`daysToRemediate` day)) - to_days(now())) > 60)
+                  then '61-90'
+              when ((to_days((`exp`.`dateInformed` + interval `rv`.`daysToRemediate` day)) - to_days(now())) > 60)
+                  then '61-90'
+              when ((to_days((`exp`.`dateInformed` + interval `rv`.`daysToRemediate` day)) - to_days(now())) > 30)
+                  then '31-60'
+              when ((to_days((`exp`.`dateInformed` + interval `rv`.`daysToRemediate` day)) - to_days(now())) > 20)
+                  then '21-30'
+              when ((to_days((`exp`.`dateInformed` + interval `rv`.`daysToRemediate` day)) - to_days(now())) > 15)
+                  then '16-20'
+              when ((to_days((`exp`.`dateInformed` + interval `rv`.`daysToRemediate` day)) - to_days(now())) > 10)
+                  then '11-15'
+              when ((to_days((`exp`.`dateInformed` + interval `rv`.`daysToRemediate` day)) - to_days(now())) > 5)
+                  then '6-10'
+              when ((to_days((`exp`.`dateInformed` + interval `rv`.`daysToRemediate` day)) - to_days(now())) = 5)
+                  then '5'
+              when ((to_days((`exp`.`dateInformed` + interval `rv`.`daysToRemediate` day)) - to_days(now())) = 4)
+                  then '4'
+              when ((to_days((`exp`.`dateInformed` + interval `rv`.`daysToRemediate` day)) - to_days(now())) = 3)
+                  then '3'
+              when ((to_days((`exp`.`dateInformed` + interval `rv`.`daysToRemediate` day)) - to_days(now())) = 2)
+                  then '2'
+              when ((to_days((`exp`.`dateInformed` + interval `rv`.`daysToRemediate` day)) - to_days(now())) = 1)
+                  then '1'
+              else 'Overdue' end) desc;
+
+create view vw_exposureAging_postSlaIncorrect as
+select `api`.`id`                                                                               AS `apiId`,
+       `asm`.`id`                                                                               AS `evalId`,
+       `exp`.`id`                                                                               AS `resultId`,
+       (select `api_assessment`.`contacts`.`name`
+        from `api_assessment`.`contacts`
+        where (`api_assessment`.`contacts`.`id` = `api`.`vpOwnerId`))                           AS `vpOwner`,
+       (select `api_assessment`.`contacts`.`name`
+        from `api_assessment`.`contacts`
+        where (`api_assessment`.`contacts`.`id` = `api`.`directorOwnerId`))                     AS `directorOwner`,
+       (select `api_assessment`.`contacts`.`name`
+        from `api_assessment`.`contacts`
+        where (`api_assessment`.`contacts`.`id` = `api`.`srManagerOwnerId`))                    AS `SrManager`,
+       (select `api_assessment`.`contacts`.`name`
+        from `api_assessment`.`contacts`
+        where (`api_assessment`.`contacts`.`id` = `api`.`managerOwnerId`))                      AS `Manager`,
+       `poc`.`name`                                                                             AS `pointOfContact`,
+       `intk`.`name`                                                                            AS `intake`,
+       `apio`.`name`                                                                            AS `apiOrigin`,
+       `api`.`apiBasePath`                                                                      AS `apiFamily`,
+       `api`.`apiResourcePath`                                                                  AS `apiPath`,
+       `exp`.`standardId`                                                                       AS `issueId`,
+       (case when (`exp`.`compensatingcontrolId` is null) then 0 else 1 end)                    AS `isCompensated`,
+       (select `api_assessment`.`remediationvalues`.`remediationValue`
+        from `api_assessment`.`remediationvalues`
+        where (`api_assessment`.`remediationvalues`.`id` = `rkm`.`remediationValueId`))         AS `originalSla`,
+       (case
+            when `exp`.`compensatingcontrolId` then (select `api_assessment`.`remediationvalues`.`remediationValue`
+                                                     from `api_assessment`.`remediationvalues`
+                                                     where (`api_assessment`.`remediationvalues`.`id` = `exp`.`compensatedSLAId`))
+            else NULL end)                                                                      AS `compSla`,
+       (select `api_assessment`.`remediationvalues`.`remediationValue`
+        from `api_assessment`.`remediationvalues`
+        where (`api_assessment`.`remediationvalues`.`id` = `exp`.`finalSLAId`))                 AS `finalSla`,
+       (select `api_assessment`.`states`.`name`
+        from `api_assessment`.`states`
+        where (`api_assessment`.`states`.`id` = `asm`.`stateId`))                               AS `pfr`,
+       `exp`.`dateInformed`                                                                     AS `dateInformed`,
+       `exp`.`completedDate`                                                                    AS `completedDate`,
+       (`exp`.`dateInformed` + interval `rv`.`daysToRemediate` day)                             AS `targetDate`,
+       (case when (`exp`.`completedDate` is null) then 'No' else 'Yes' end)                     AS `isRemediated`,
+       (to_days((`exp`.`dateInformed` + interval `rv`.`daysToRemediate` day)) - to_days(now())) AS `daysLeft`,
+       (case
+            when ((to_days((`exp`.`dateInformed` + interval `rv`.`daysToRemediate` day)) - to_days(now())) > 90)
+                then '>90'
+            when ((to_days((`exp`.`dateInformed` + interval `rv`.`daysToRemediate` day)) - to_days(now())) > 60)
+                then '61-90'
+            when ((to_days((`exp`.`dateInformed` + interval `rv`.`daysToRemediate` day)) - to_days(now())) > 60)
+                then '61-90'
+            when ((to_days((`exp`.`dateInformed` + interval `rv`.`daysToRemediate` day)) - to_days(now())) > 30)
+                then '31-60'
+            when ((to_days((`exp`.`dateInformed` + interval `rv`.`daysToRemediate` day)) - to_days(now())) > 20)
+                then '21-30'
+            when ((to_days((`exp`.`dateInformed` + interval `rv`.`daysToRemediate` day)) - to_days(now())) > 15)
+                then '16-20'
+            when ((to_days((`exp`.`dateInformed` + interval `rv`.`daysToRemediate` day)) - to_days(now())) > 10)
+                then '11-15'
+            when ((to_days((`exp`.`dateInformed` + interval `rv`.`daysToRemediate` day)) - to_days(now())) > 5)
+                then '6-10'
+            when ((to_days((`exp`.`dateInformed` + interval `rv`.`daysToRemediate` day)) - to_days(now())) = 5) then '5'
+            when ((to_days((`exp`.`dateInformed` + interval `rv`.`daysToRemediate` day)) - to_days(now())) = 4) then '4'
+            when ((to_days((`exp`.`dateInformed` + interval `rv`.`daysToRemediate` day)) - to_days(now())) = 3) then '3'
+            when ((to_days((`exp`.`dateInformed` + interval `rv`.`daysToRemediate` day)) - to_days(now())) = 2) then '2'
+            when ((to_days((`exp`.`dateInformed` + interval `rv`.`daysToRemediate` day)) - to_days(now())) = 1) then '1'
+            else 'Overdue' end)                                                                 AS `aging`,
+       (case
+            when ((`exp`.`completedDate` is null) and
+                  ((to_days((`exp`.`dateInformed` + interval `rv`.`daysToRemediate` day)) - to_days(now())) < 0))
+                then 'In violation'
+            when (`exp`.`completedDate` is null) then 'In progress'
+            else 'Complete' end)                                                                AS `state`,
+       (select `api_assessment`.`remediationStatus`.`status`
+        from `api_assessment`.`remediationStatus`
+        where (`exp`.`remediationStatusId` = `api_assessment`.`remediationStatus`.`id`))        AS `RemediationStatus`,
+       `ss`.`originalSecurityPractice`                                                          AS `ReqNo`,
+       `ss`.`securityPractice`                                                                  AS `securityPractice`,
+       `ss`.`requirement`                                                                       AS `requirement`,
+       `ss`.`shortDescription`                                                                  AS `shortDescription`,
+       `ss`.`longDescription`                                                                   AS `longDescription`
+from (((((((((((`api_assessment`.`assessmentresults` `exp` join (select `asm`.`id`                                                 AS `id`,
+                                                                        ((`ct`.`riskScore` + `cb`.`riskScore`) + `ds`.`riskScore`) AS `riskScore`
+                                                                 from (((((`api_assessment`.`assessments` `asm` join `api_assessment`.`apis` `a`
+                                                                           on ((`a`.`id` = `asm`.`apiId`))) join `api_assessment`.`apiInventory` `apiInv`
+                                                                          on ((`apiInv`.`id` = `a`.`apiInventoryId`))) join `api_assessment`.`consumertypes` `ct`
+                                                                         on ((`ct`.`id` = `apiInv`.`consumerTypeID`))) join `api_assessment`.`consumptionbreadths` `cb`
+                                                                        on ((`cb`.`id` = `apiInv`.`consumptionBreadthId`))) join `api_assessment`.`datasensitivities` `ds`
+                                                                       on ((`ds`.`id` = `apiInv`.`dataSensitivityId`)))) `riskscores`
+                on ((`riskscores`.`id` = `exp`.`assessmentId`))) join `api_assessment`.`securitystandards` `ss`
+               on ((`ss`.`id` = `exp`.`standardId`))) join `api_assessment`.`rasbands` `rb`
+              on (((`rb`.`lowerBound` <= `riskscores`.`riskScore`) and
+                   (`rb`.`upperBound` >= `riskscores`.`riskScore`)))) join `api_assessment`.`riskmappings` `rkm`
+             on (((`rb`.`id` = `rkm`.`rasBandId`) and
+                  (`ss`.`criticality` = `rkm`.`criticality`)))) join `api_assessment`.`assessments` `asm`
+            on ((`exp`.`assessmentId` = `asm`.`id`))) join `api_assessment`.`apis` `api`
+           on ((`api`.`id` = `asm`.`apiId`))) join `api_assessment`.`remediationvalues` `rv`
+          on ((`rv`.`id` = `exp`.`finalSLAId`))) left join `api_assessment`.`intakes` `intk`
+         on ((`intk`.`id` = `asm`.`intakeId`))) left join `api_assessment`.`apiorigins` `apio`
+        on ((`apio`.`id` = `api`.`apiOriginId`))) left join `api_assessment`.`contacts` `poc`
+       on ((`poc`.`id` = `api`.`pointOfContactId`))) left join `api_assessment`.`states` `st`
+      on ((`asm`.`stateId` = `st`.`id`)))
+where ((`st`.`name` in ('Pass', 'Fail')) and (`ss`.`isAdvisory` = 0) and (`asm`.`supersededById` is null) and
+       `exp`.`finalSLAId` in (select `api_assessment`.`remediationvalues`.`id`
+                              from `api_assessment`.`remediationvalues`
+                              where (`api_assessment`.`remediationvalues`.`id` in (2, 3))))
+order by `api`.`vpOwnerId`,
+         (case
+              when ((to_days((`exp`.`dateInformed` + interval `rv`.`daysToRemediate` day)) - to_days(now())) > 90)
+                  then '>90'
+              when ((to_days((`exp`.`dateInformed` + interval `rv`.`daysToRemediate` day)) - to_days(now())) > 60)
+                  then '61-90'
+              when ((to_days((`exp`.`dateInformed` + interval `rv`.`daysToRemediate` day)) - to_days(now())) > 60)
+                  then '61-90'
+              when ((to_days((`exp`.`dateInformed` + interval `rv`.`daysToRemediate` day)) - to_days(now())) > 30)
+                  then '31-60'
+              when ((to_days((`exp`.`dateInformed` + interval `rv`.`daysToRemediate` day)) - to_days(now())) > 20)
+                  then '21-30'
+              when ((to_days((`exp`.`dateInformed` + interval `rv`.`daysToRemediate` day)) - to_days(now())) > 15)
+                  then '16-20'
+              when ((to_days((`exp`.`dateInformed` + interval `rv`.`daysToRemediate` day)) - to_days(now())) > 10)
+                  then '11-15'
+              when ((to_days((`exp`.`dateInformed` + interval `rv`.`daysToRemediate` day)) - to_days(now())) > 5)
+                  then '6-10'
+              when ((to_days((`exp`.`dateInformed` + interval `rv`.`daysToRemediate` day)) - to_days(now())) = 5)
+                  then '5'
+              when ((to_days((`exp`.`dateInformed` + interval `rv`.`daysToRemediate` day)) - to_days(now())) = 4)
+                  then '4'
+              when ((to_days((`exp`.`dateInformed` + interval `rv`.`daysToRemediate` day)) - to_days(now())) = 3)
+                  then '3'
+              when ((to_days((`exp`.`dateInformed` + interval `rv`.`daysToRemediate` day)) - to_days(now())) = 2)
+                  then '2'
+              when ((to_days((`exp`.`dateInformed` + interval `rv`.`daysToRemediate` day)) - to_days(now())) = 1)
+                  then '1'
+              else 'Overdue' end) desc;
+
+create view vw_exposureHeatmap as
+select `ct`.`name`             AS `vpOwner`,
+       `apio`.`name`           AS `apiOrigin`,
+       `ss`.`securityPractice` AS `securityPractice`,
+       `rb`.`name`             AS `RiskBand`,
+       count(0)                AS `exposureCount`
+from ((((((((`api_assessment`.`assessmentresults` `exp` join `api_assessment`.`assessments` `asm`
+             on ((`asm`.`id` = `exp`.`assessmentId`))) join `api_assessment`.`apis` `api`
+            on ((`api`.`id` = `asm`.`apiId`))) join `api_assessment`.`securitystandards` `ss`
+           on ((`ss`.`id` = `exp`.`standardId`))) left join `api_assessment`.`apiorigins` `apio`
+          on ((`apio`.`id` = `api`.`apiOriginId`))) left join `api_assessment`.`contacts` `ct`
+         on (((`ct`.`id` = `api`.`vpOwnerId`) and (`ct`.`roleId` = (select `api_assessment`.`contactroles`.`id`
+                                                                    from `api_assessment`.`contactroles`
+                                                                    where (`api_assessment`.`contactroles`.`role` = 'vpOwner')))))) left join `api_assessment`.`states` `st`
+        on ((`st`.`id` = `asm`.`stateId`))) join (select `asm`.`id`                                                 AS `id`,
+                                                         ((`ct`.`riskScore` + `cb`.`riskScore`) + `ds`.`riskScore`) AS `riskScore`
+                                                  from (((((`api_assessment`.`assessments` `asm` join `api_assessment`.`apis` `a`
+                                                            on ((`a`.`id` = `asm`.`apiId`))) join `api_assessment`.`apiInventory` `apiInv`
+                                                           on ((`apiInv`.`id` = `a`.`apiInventoryId`))) join `api_assessment`.`consumertypes` `ct`
+                                                          on ((`ct`.`id` = `apiInv`.`consumerTypeID`))) join `api_assessment`.`consumptionbreadths` `cb`
+                                                         on ((`cb`.`id` = `apiInv`.`consumptionBreadthId`))) join `api_assessment`.`datasensitivities` `ds`
+                                                        on ((`ds`.`id` = `apiInv`.`dataSensitivityId`)))) `riskScores`
+       on ((`riskScores`.`id` = `exp`.`assessmentId`))) join `api_assessment`.`rasbands` `rb`
+      on (((`rb`.`lowerBound` <= `riskScores`.`riskScore`) and (`rb`.`upperBound` >= `riskScores`.`riskScore`))))
+where ((`st`.`name` in ('Pass', 'Fail')) and (`exp`.`present` = 0) and (`asm`.`supersededById` is null) and
+       (`ss`.`isAdvisory` = 0))
+group by `ct`.`name`, `apio`.`name`, `ss`.`securityPractice`, `rb`.`name`;
+
+create view vw_exposureRemediationTracker as
+select `api_assessment`.`agings`.`apiOrigin` AS `apiOrigin`,
+       `api_assessment`.`agings`.`vpOwner`   AS `vpOwner`,
+       `api_assessment`.`agings`.`finalSLA`  AS `finalSLA`,
+       `api_assessment`.`agings`.`state`     AS `state`,
+       count(0)                              AS `exposureCount`
+from `api_assessment`.`vw_agingsForRemediationTracking` `agings`
+where (`api_assessment`.`agings`.`state` <> 'Complete')
+group by `api_assessment`.`agings`.`apiOrigin`, `api_assessment`.`agings`.`vpOwner`,
+         `api_assessment`.`agings`.`finalSLA`, `api_assessment`.`agings`.`state`
+order by `api_assessment`.`agings`.`apiOrigin`, `api_assessment`.`agings`.`vpOwner`,
+         `api_assessment`.`agings`.`finalSLA`, `api_assessment`.`agings`.`state`;
+
+create view vw_failedStandardsCountByAPI as
+select `ct`.`name`             AS `vpOwner`,
+       `apio`.`name`           AS `apiOrigin`,
+       `api`.`apiBasePath`     AS `apiFamily`,
+       `api`.`apiResourcePath` AS `api`,
+       count(`asr`.`id`)       AS `standardCount`
+from ((((((`api_assessment`.`apis` `api` join `api_assessment`.`assessments` `asm`
+           on ((`api`.`id` = `asm`.`apiId`))) join `api_assessment`.`assessmentresults` `asr`
+          on ((`asm`.`id` = `asr`.`assessmentId`))) join `api_assessment`.`securitystandards` `ss`
+         on ((`ss`.`id` = `asr`.`standardId`))) left join `api_assessment`.`apiorigins` `apio`
+        on ((`apio`.`id` = `api`.`apiOriginId`))) left join `api_assessment`.`contacts` `ct`
+       on (((`ct`.`id` = `api`.`vpOwnerId`) and (`ct`.`roleId` = (select `api_assessment`.`contactroles`.`id`
+                                                                  from `api_assessment`.`contactroles`
+                                                                  where (`api_assessment`.`contactroles`.`role` = 'vpOwner')))))) left join `api_assessment`.`states` `st`
+      on ((`st`.`id` = `asm`.`stateId`)))
+where ((`st`.`name` in ('Pass', 'Fail')) and (`asm`.`supersededById` is null) and (`asr`.`present` = 0) and
+       (`ss`.`isAdvisory` = 0))
+group by `ct`.`name`, `apio`.`name`, `api`.`apiBasePath`, `api`.`apiResourcePath`;
+
+create view vw_failuresByWeek as
+select `intk`.`name`                  AS `intake`,
+       `apio`.`name`                  AS `apiorigin`,
+       week(`asm`.`submittedDate`, 0) AS `reviewweek`,
+       count(`st`.`name`)             AS `outcomecount`
+from ((((`api_assessment`.`apis` `api` left join `api_assessment`.`assessments` `asm`
+         on ((`api`.`id` = `asm`.`apiId`))) left join `api_assessment`.`intakes` `intk`
+        on ((`intk`.`id` = `asm`.`intakeId`))) left join `api_assessment`.`apiorigins` `apio`
+       on ((`apio`.`id` = `api`.`apiOriginId`))) left join `api_assessment`.`states` `st`
+      on ((`st`.`id` = `asm`.`stateId`)))
+where ((`st`.`name` = 'Fail') and (`asm`.`supersededById` is null))
+group by `intk`.`name`, `apio`.`name`, `reviewweek`;
+
+create view vw_fullInventoryByCategorizationFramework as
+select `ct`.`name`                AS `Consumer`,
+       `cb`.`name`                AS `Consumption Breadth`,
+       `ds`.`name`                AS `Data Sensitivity`,
+       `asm`.`rasScore`           AS `RiskScore`,
+       `apio`.`name`              AS `apiOrigin`,
+       count(distinct `asm`.`id`) AS `Count`
+from (((((`api_assessment`.`apiInventory` `asm` join `api_assessment`.`consumertypes` `ct`
+          on ((`ct`.`id` = `asm`.`consumerTypeID`))) left join `api_assessment`.`apiorigins` `apio`
+         on ((`apio`.`id` = `asm`.`apiOriginID`))) join `api_assessment`.`consumptionbreadths` `cb`
+        on ((`cb`.`id` = `asm`.`consumptionBreadthId`))) join `api_assessment`.`datasensitivities` `ds`
+       on ((`ds`.`id` = `asm`.`dataSensitivityId`))) join `api_assessment`.`rasbands` `rb`
+      on (((`rb`.`lowerBound` <= `asm`.`rasScore`) and (`rb`.`upperBound` >= `asm`.`rasScore`))))
+group by `ct`.`name`, `cb`.`name`, `ds`.`name`, `asm`.`rasScore`, `apio`.`name`
+order by `asm`.`rasScore` desc;
+
+create view vw_fullInventoryByRisk as
+select `rb`.`name` AS `riskMap`, `apio`.`name` AS `apiOrigin`, count(distinct `asm`.`id`) AS `count`
+from ((((((`api_assessment`.`apiInventory` `asm` join `api_assessment`.`consumertypes` `ct`
+           on ((`ct`.`id` = `asm`.`consumerTypeID`))) left join `api_assessment`.`apiorigins` `apio`
+          on ((`apio`.`id` = `asm`.`apiOriginID`))) join `api_assessment`.`consumptionbreadths` `cb`
+         on ((`cb`.`id` = `asm`.`consumptionBreadthId`))) join `api_assessment`.`datasensitivities` `ds`
+        on ((`ds`.`id` = `asm`.`dataSensitivityId`))) join `api_assessment`.`rasbands` `rb`
+       on (((`rb`.`lowerBound` <= `asm`.`rasScore`) and
+            (`rb`.`upperBound` >= `asm`.`rasScore`)))) join `api_assessment`.`riskmappings` `rkm`
+      on ((`rb`.`id` = `rkm`.`rasBandId`)))
+group by `rb`.`name`, `apio`.`name`
+order by `rb`.`id` desc;
+
+create view vw_grf_PilotDTPWeeklyVelocity as
+select `api_assessment`.`assessments`.`assessorId`             AS `assessorid`,
+       `assr`.`name`                                           AS `Assessor`,
+       count(0)                                                AS `TotalEvaluations`,
+       yearweek(`api_assessment`.`assessments`.`dateAdded`, 0) AS `Evalperiod`
+from (`api_assessment`.`assessments` join `api_assessment`.`contacts` `assr`
+      on ((`api_assessment`.`assessments`.`assessorId` = `assr`.`id`)))
+where (`assr`.`name` in ('amondal', 'egarcia', 'ggonzalez'))
+group by `api_assessment`.`assessments`.`assessorId`, `Evalperiod`
+order by `Evalperiod` desc, `assr`.`name`;
+
+create view vw_grf_UniqueAPIs_weeklyCounts as
+select `api_assessment`.`vw_grf_uniqueAPIs`.`apiId`        AS `apiID`,
+       `api_assessment`.`vw_grf_uniqueAPIs`.`assessmentID` AS `assessmentID`,
+       `api_assessment`.`vw_grf_uniqueAPIs`.`apiOrigin`    AS `apiOrigin`,
+       `api_assessment`.`vw_grf_uniqueAPIs`.`Intake`       AS `Intake`,
+       `api_assessment`.`vw_grf_uniqueAPIs`.`VP`           AS `VP`,
+       `api_assessment`.`vw_grf_uniqueAPIs`.`dateadded`    AS `dateadded`,
+       `api_assessment`.`vw_grf_uniqueAPIs`.`evalPeriod`   AS `evalPeriod`,
+       count(0)                                            AS `APIs`
+from `api_assessment`.`vw_grf_uniqueAPIs`
+group by `api_assessment`.`vw_grf_uniqueAPIs`.`evalPeriod`;
+
+create view vw_grf_evaluations as
+select distinct `asm`.`apiId`                     AS `apiId`,
+                `asm`.`id`                        AS `assessmentID`,
+                `apio`.`name`                     AS `apiOrigin`,
+                `vp`.`name`                       AS `VP`,
+                `api_assessment`.`intakes`.`name` AS `Intake`,
+                `asm`.`uniqueEval`                AS `isUnique`,
+                `asm`.`dateAdded`                 AS `dateadded`,
+                yearweek(`asm`.`dateAdded`, 0)    AS `evalPeriod`,
+                `api_assessment`.`states`.`name`  AS `State`,
+                `asm`.`submittedDate`             AS `submittedDate`
+from (((((`api_assessment`.`apis` `a` join `api_assessment`.`assessments` `asm`
+          on ((`a`.`id` = `asm`.`apiId`))) join `api_assessment`.`apiorigins` `apio`
+         on ((`apio`.`id` = `a`.`apiOriginId`))) join `api_assessment`.`intakes`
+        on ((`api_assessment`.`intakes`.`id` = `asm`.`intakeId`))) join `api_assessment`.`contacts` `vp`
+       on ((`vp`.`id` = `a`.`vpOwnerId`))) join `api_assessment`.`states`
+      on ((`api_assessment`.`states`.`id` = `asm`.`stateId`)))
+where (`api_assessment`.`states`.`name` in ('Pass', 'Fail', 'Review'));
+
+create view vw_grf_evaluations_months as
+select distinct `asm`.`apiId`                     AS `apiId`,
+                `asm`.`id`                        AS `assessmentID`,
+                `apio`.`name`                     AS `apiOrigin`,
+                `vp`.`name`                       AS `VP`,
+                `api_assessment`.`intakes`.`name` AS `Intake`,
+                `asm`.`uniqueEval`                AS `isUnique`,
+                `asm`.`dateAdded`                 AS `dateadded`,
+                yearweek(`asm`.`dateAdded`, 0)    AS `evalPeriod`,
+                month(`asm`.`dateAdded`)          AS `Month`,
+                monthname(`asm`.`dateAdded`)      AS `MonthName`,
+                year(`asm`.`dateAdded`)           AS `Year`,
+                week(`asm`.`dateAdded`, 3)        AS `WeekofYear`
+from ((((`api_assessment`.`apis` `a` join `api_assessment`.`assessments` `asm`
+         on ((`a`.`id` = `asm`.`apiId`))) join `api_assessment`.`apiorigins` `apio`
+        on ((`apio`.`id` = `a`.`apiOriginId`))) join `api_assessment`.`intakes`
+       on ((`api_assessment`.`intakes`.`id` = `asm`.`intakeId`))) join `api_assessment`.`contacts` `vp`
+      on ((`vp`.`id` = `a`.`vpOwnerId`)))
+where (`asm`.`stateId` in (1, 2, 3))
+order by `evalPeriod`;
+
+create view vw_grf_evaluations_savedByIntake as
+select distinct `asm`.`apiId`                     AS `apiId`,
+                `asm`.`id`                        AS `assessmentID`,
+                `apio`.`name`                     AS `apiOrigin`,
+                `vp`.`name`                       AS `VP`,
+                `api_assessment`.`intakes`.`name` AS `Intake`,
+                `api_assessment`.`states`.`name`  AS `State`,
+                `asm`.`dateAdded`                 AS `dateadded`,
+                yearweek(`asm`.`dateAdded`, 0)    AS `evalPeriod`,
+                `asr`.`finalSLAId`                AS `SLAID`,
+                `asr`.`completedDate`             AS `CompletedDate`
+from ((((((`api_assessment`.`apis` `a` join `api_assessment`.`assessments` `asm`
+           on ((`a`.`id` = `asm`.`apiId`))) join `api_assessment`.`assessmentresults` `asr`
+          on ((`asm`.`id` = `asr`.`assessmentId`))) join `api_assessment`.`apiorigins` `apio`
+         on ((`apio`.`id` = `a`.`apiOriginId`))) join `api_assessment`.`intakes`
+        on ((`api_assessment`.`intakes`.`id` = `asm`.`intakeId`))) join `api_assessment`.`contacts` `vp`
+       on ((`vp`.`id` = `a`.`vpOwnerId`))) join `api_assessment`.`states`
+      on ((`api_assessment`.`states`.`id` = `asm`.`stateId`)))
+where (`asr`.`finalSLAId` in (2, 3));
+
+create view vw_grf_evaluations_weeklyCounts as
+select `api_assessment`.`vw_grf_evaluations`.`apiId`        AS `apiID`,
+       `api_assessment`.`vw_grf_evaluations`.`assessmentID` AS `assessmentID`,
+       `api_assessment`.`vw_grf_evaluations`.`apiOrigin`    AS `apiOrigin`,
+       `api_assessment`.`vw_grf_evaluations`.`Intake`       AS `Intake`,
+       `api_assessment`.`vw_grf_evaluations`.`VP`           AS `VP`,
+       `api_assessment`.`vw_grf_evaluations`.`dateadded`    AS `dateadded`,
+       `api_assessment`.`vw_grf_evaluations`.`evalPeriod`   AS `evalPeriod`,
+       count(0)                                             AS `Evals`
+from `api_assessment`.`vw_grf_evaluations`
+group by `api_assessment`.`vw_grf_evaluations`.`evalPeriod`;
+
+create view vw_grf_exposureHeatmap as
+select `ct`.`name`             AS `vpOwner`,
+       `apio`.`name`           AS `apiOrigin`,
+       `ss`.`securityPractice` AS `securityPractice`,
+       `rb`.`name`             AS `RiskBand`,
+       count(0)                AS `exposureCount`
+from ((((((((`api_assessment`.`assessmentresults` `exp` join `api_assessment`.`assessments` `asm`
+             on ((`asm`.`id` = `exp`.`assessmentId`))) join `api_assessment`.`apis` `api`
+            on ((`api`.`id` = `asm`.`apiId`))) join `api_assessment`.`securitystandards` `ss`
+           on ((`ss`.`id` = `exp`.`standardId`))) left join `api_assessment`.`apiorigins` `apio`
+          on ((`apio`.`id` = `api`.`apiOriginId`))) left join `api_assessment`.`contacts` `ct`
+         on (((`ct`.`id` = `api`.`vpOwnerId`) and (`ct`.`roleId` = (select `api_assessment`.`contactroles`.`id`
+                                                                    from `api_assessment`.`contactroles`
+                                                                    where (`api_assessment`.`contactroles`.`role` = 'vpOwner')))))) left join `api_assessment`.`states` `st`
+        on ((`st`.`id` = `asm`.`stateId`))) join (select `asm`.`id`                                                 AS `id`,
+                                                         ((`ct`.`riskScore` + `cb`.`riskScore`) + `ds`.`riskScore`) AS `riskScore`
+                                                  from (((((`api_assessment`.`assessments` `asm` join `api_assessment`.`apis` `api`
+                                                            on ((`api`.`id` = `asm`.`apiId`))) join `api_assessment`.`apiInventory` `ai`
+                                                           on ((`ai`.`id` = `api`.`apiInventoryId`))) join `api_assessment`.`consumertypes` `ct`
+                                                          on ((`ct`.`id` = `ai`.`consumerTypeID`))) join `api_assessment`.`consumptionbreadths` `cb`
+                                                         on ((`cb`.`id` = `ai`.`consumptionBreadthId`))) join `api_assessment`.`datasensitivities` `ds`
+                                                        on ((`ds`.`id` = `ai`.`dataSensitivityId`)))) `riskScores`
+       on ((`riskScores`.`id` = `exp`.`assessmentId`))) join `api_assessment`.`rasbands` `rb`
+      on (((`rb`.`lowerBound` <= `riskScores`.`riskScore`) and (`rb`.`upperBound` >= `riskScores`.`riskScore`))))
+where ((`st`.`name` in ('Pass', 'Fail')) and (`exp`.`present` = 0) and (`asm`.`supersededById` is null) and
+       (`ss`.`isAdvisory` = 0))
+group by `ct`.`name`, `apio`.`name`, `ss`.`securityPractice`, `rb`.`name`;
+
+create view vw_grf_inventoryForecast as
+select `i`.`id`              AS `inventoryID`,
+       `org`.`name`          AS `apiOrigin`,
+       `plat`.`name`         AS `apiPlatform`,
+       `i`.`apiProxyPath`    AS `apiproxypath`,
+       `i`.`apiBasePath`     AS `apibasepath`,
+       `i`.`apiResourcePath` AS `apiresourcepath`,
+       `i`.`ProxyURL`        AS `proxyurl`,
+       `i`.`ClearwaterURL`   AS `clearwaterurl`,
+       `vp`.`name`           AS `VP`,
+       `dir`.`name`          AS `Dir`,
+       `srmgr`.`name`        AS `SrManager`,
+       `mgr`.`name`          AS `Manager`,
+       `poc`.`name`          AS `POC`,
+       `i`.`rasScore`        AS `rasScore`
+from ((((((((`api_assessment`.`apiInventory` `i` left join `api_assessment`.`apis` `a`
+             on ((`i`.`id` = `a`.`apiInventoryId`))) join `api_assessment`.`apiorigins` `org`
+            on ((`i`.`apiOriginID` = `org`.`id`))) join `api_assessment`.`apiplatforms` `plat`
+           on ((`i`.`apiPlatformID` = `plat`.`id`))) join `api_assessment`.`contacts` `vp`
+          on ((`i`.`vpOwnerId` = `vp`.`id`))) join `api_assessment`.`contacts` `dir`
+         on ((`i`.`directorOwnerId` = `dir`.`id`))) join `api_assessment`.`contacts` `srmgr`
+        on ((`i`.`srManagerOwnerId` = `srmgr`.`id`))) join `api_assessment`.`contacts` `mgr`
+       on ((`i`.`managerOwnerId` = `mgr`.`id`))) join `api_assessment`.`contacts` `poc`
+      on ((`i`.`pointOfContactId` = `poc`.`id`)))
+where (`a`.`apiInventoryId` is null)
+order by `i`.`rasScore` desc;
+
+create view vw_grf_ratios_weekly as
+select `api_assessment`.`evc`.`evalPeriod`                                        AS `evalperiod`,
+       `api_assessment`.`evc`.`Evals`                                             AS `Evaluations`,
+       `api_assessment`.`uac`.`APIs`                                              AS `APIs`,
+       1                                                                          AS `apiRatio`,
+       round((`api_assessment`.`evc`.`Evals` / `api_assessment`.`uac`.`APIs`), 1) AS `evalRatio`
+from (`api_assessment`.`vw_grf_evaluations_weeklyCounts` `evc` join `api_assessment`.`vw_grf_UniqueAPIs_weeklyCounts` `uac`
+      on ((`api_assessment`.`evc`.`evalPeriod` = `api_assessment`.`uac`.`evalPeriod`)));
+
+create view vw_grf_uniqueAPIs as
+select distinct `asm`.`apiId`                     AS `apiId`,
+                `asm`.`id`                        AS `assessmentID`,
+                `apio`.`name`                     AS `apiOrigin`,
+                `vp`.`name`                       AS `VP`,
+                `api_assessment`.`intakes`.`name` AS `Intake`,
+                `asm`.`dateAdded`                 AS `dateadded`,
+                yearweek(`a`.`dateAdded`, 0)      AS `evalPeriod`
+from ((((`api_assessment`.`apis` `a` join `api_assessment`.`assessments` `asm`
+         on ((`a`.`id` = `asm`.`apiId`))) join `api_assessment`.`apiorigins` `apio`
+        on ((`apio`.`id` = `a`.`apiOriginId`))) join `api_assessment`.`intakes`
+       on ((`api_assessment`.`intakes`.`id` = `asm`.`intakeId`))) join `api_assessment`.`contacts` `vp`
+      on ((`vp`.`id` = `a`.`vpOwnerId`)))
+where ((`asm`.`supersededById` is null) and (`asm`.`stateId` in (1, 2, 3)));
+
+create view vw_grf_uniqueAPIs_forecast as
+select 'Q1'                                                                                             AS `Quarter`,
+       (round(avg(`api_assessment`.`vw_grf_UniqueAPIs_weeklyCounts`.`APIs`), 0) * 13)                   AS `Total`,
+       (((round(avg(`api_assessment`.`vw_grf_UniqueAPIs_weeklyCounts`.`APIs`), 0) * 13) / 2500) *
+        100)                                                                                            AS `Percent of Quarter`,
+       (((round(avg(`api_assessment`.`vw_grf_UniqueAPIs_weeklyCounts`.`APIs`), 0) * 13) / 10000) *
+        100)                                                                                            AS `Percent of OKR`
+from `api_assessment`.`vw_grf_UniqueAPIs_weeklyCounts`
+where (`api_assessment`.`vw_grf_UniqueAPIs_weeklyCounts`.`evalPeriod` like '2021%')
+union
+select 'Q2'                                                                                              AS `Q2`,
+       (round(avg(`api_assessment`.`vw_grf_UniqueAPIs_weeklyCounts`.`APIs`), 0) * 26)                    AS `Q2 Total`,
+       ((((round(avg(`api_assessment`.`vw_grf_UniqueAPIs_weeklyCounts`.`APIs`), 0) * 26) -
+          (round(avg(`api_assessment`.`vw_grf_UniqueAPIs_weeklyCounts`.`APIs`), 0) * 13)) / 2500) *
+        100)                                                                                             AS `Percent of Quarter`,
+       (((round(avg(`api_assessment`.`vw_grf_UniqueAPIs_weeklyCounts`.`APIs`), 0) * 26) / 10000) *
+        100)                                                                                             AS `Percent of OKR`
+from `api_assessment`.`vw_grf_UniqueAPIs_weeklyCounts`
+where (`api_assessment`.`vw_grf_UniqueAPIs_weeklyCounts`.`evalPeriod` like '2021%')
+union
+select 'Q3'                                                                                              AS `Q3`,
+       (round(avg(`api_assessment`.`vw_grf_UniqueAPIs_weeklyCounts`.`APIs`), 0) * 39)                    AS `Q3 Total`,
+       ((((round(avg(`api_assessment`.`vw_grf_UniqueAPIs_weeklyCounts`.`APIs`), 0) * 39) -
+          (round(avg(`api_assessment`.`vw_grf_UniqueAPIs_weeklyCounts`.`APIs`), 0) * 26)) / 2500) *
+        100)                                                                                             AS `Percent of Quarter`,
+       (((round(avg(`api_assessment`.`vw_grf_UniqueAPIs_weeklyCounts`.`APIs`), 0) * 39) / 10000) *
+        100)                                                                                             AS `Percent of OKR`
+from `api_assessment`.`vw_grf_UniqueAPIs_weeklyCounts`
+where (`api_assessment`.`vw_grf_UniqueAPIs_weeklyCounts`.`evalPeriod` like '2021%')
+union
+select 'Q4'                                                                                              AS `Q4`,
+       (round(avg(`api_assessment`.`vw_grf_UniqueAPIs_weeklyCounts`.`APIs`), 0) * 52)                    AS `Q4 Total`,
+       ((((round(avg(`api_assessment`.`vw_grf_UniqueAPIs_weeklyCounts`.`APIs`), 0) * 52) -
+          (round(avg(`api_assessment`.`vw_grf_UniqueAPIs_weeklyCounts`.`APIs`), 0) * 39)) / 2500) *
+        100)                                                                                             AS `Percent of Quarter`,
+       (((round(avg(`api_assessment`.`vw_grf_UniqueAPIs_weeklyCounts`.`APIs`), 0) * 52) / 10000) *
+        100)                                                                                             AS `Percent of OKR`
+from `api_assessment`.`vw_grf_UniqueAPIs_weeklyCounts`
+where (`api_assessment`.`vw_grf_UniqueAPIs_weeklyCounts`.`evalPeriod` like '2021%');
+
+create view vw_grf_uniqueAPIs_savedByIntake as
+select `a`.`id`                          AS `apiID`,
+       `asm`.`id`                        AS `assessmentID`,
+       `apio`.`name`                     AS `apiOrigin`,
+       `api_assessment`.`intakes`.`name` AS `Intake`,
+       `api_assessment`.`states`.`name`  AS `State`,
+       `vp`.`name`                       AS `VP`,
+       `a`.`dateAdded`                   AS `dateadded`,
+       yearweek(`a`.`dateAdded`, 0)      AS `evalPeriod`,
+       `asr`.`finalSLAId`                AS `SLAID`,
+       `asr`.`completedDate`             AS `CompletedDate`
+from ((((((`api_assessment`.`apis` `a` left join `api_assessment`.`assessments` `asm`
+           on ((`a`.`id` = `asm`.`apiId`))) join `api_assessment`.`assessmentresults` `asr`
+          on ((`asm`.`id` = `asr`.`assessmentId`))) join `api_assessment`.`apiorigins` `apio`
+         on ((`apio`.`id` = `a`.`apiOriginId`))) join `api_assessment`.`intakes`
+        on ((`api_assessment`.`intakes`.`id` = `asm`.`intakeId`))) join `api_assessment`.`states`
+       on ((`api_assessment`.`states`.`id` = `asm`.`stateId`))) join `api_assessment`.`contacts` `vp`
+      on ((`vp`.`id` = `a`.`vpOwnerId`)))
+where ((`asm`.`id` is not null) and (`asm`.`supersededById` is null) and (`asr`.`finalSLAId` in (2, 3)));
+
+create view vw_reportingAgingFormatted as
+select `api_assessment`.`vw_reportingAgingSimplified`.`vpOwner`   AS `VP`,
+       sum((case
+                when (`api_assessment`.`vw_reportingAgingSimplified`.`aging` = '>90')
+                    then `api_assessment`.`vw_reportingAgingSimplified`.`CNT`
+                else 0 end))                                      AS `>90`,
+       sum((case
+                when (`api_assessment`.`vw_reportingAgingSimplified`.`aging` = '61-90')
+                    then `api_assessment`.`vw_reportingAgingSimplified`.`CNT`
+                else 0 end))                                      AS `61-90`,
+       sum((case
+                when (`api_assessment`.`vw_reportingAgingSimplified`.`aging` = '31-60')
+                    then `api_assessment`.`vw_reportingAgingSimplified`.`CNT`
+                else 0 end))                                      AS `31-60`,
+       sum((case
+                when (`api_assessment`.`vw_reportingAgingSimplified`.`aging` = '21-30')
+                    then `api_assessment`.`vw_reportingAgingSimplified`.`CNT`
+                else 0 end))                                      AS `21-30`,
+       sum((case
+                when (`api_assessment`.`vw_reportingAgingSimplified`.`aging` = '16-20')
+                    then `api_assessment`.`vw_reportingAgingSimplified`.`CNT`
+                else 0 end))                                      AS `16-20`,
+       sum((case
+                when (`api_assessment`.`vw_reportingAgingSimplified`.`aging` = '11-15')
+                    then `api_assessment`.`vw_reportingAgingSimplified`.`CNT`
+                else 0 end))                                      AS `11-15`,
+       sum((case
+                when (`api_assessment`.`vw_reportingAgingSimplified`.`aging` = '6-10')
+                    then `api_assessment`.`vw_reportingAgingSimplified`.`CNT`
+                else 0 end))                                      AS `6-10`,
+       sum((case
+                when (`api_assessment`.`vw_reportingAgingSimplified`.`aging` = '5')
+                    then `api_assessment`.`vw_reportingAgingSimplified`.`CNT`
+                else 0 end))                                      AS `5`,
+       sum((case
+                when (`api_assessment`.`vw_reportingAgingSimplified`.`aging` = '4')
+                    then `api_assessment`.`vw_reportingAgingSimplified`.`CNT`
+                else 0 end))                                      AS `4`,
+       sum((case
+                when (`api_assessment`.`vw_reportingAgingSimplified`.`aging` = '3')
+                    then `api_assessment`.`vw_reportingAgingSimplified`.`CNT`
+                else 0 end))                                      AS `3`,
+       sum((case
+                when (`api_assessment`.`vw_reportingAgingSimplified`.`aging` = '2')
+                    then `api_assessment`.`vw_reportingAgingSimplified`.`CNT`
+                else 0 end))                                      AS `2`,
+       sum((case
+                when (`api_assessment`.`vw_reportingAgingSimplified`.`aging` = '1')
+                    then `api_assessment`.`vw_reportingAgingSimplified`.`CNT`
+                else 0 end))                                      AS `1`,
+       sum((case
+                when (`api_assessment`.`vw_reportingAgingSimplified`.`aging` = 'Overdue')
+                    then `api_assessment`.`vw_reportingAgingSimplified`.`CNT`
+                else 0 end))                                      AS `Overdue`,
+       `api_assessment`.`vw_reportingAgingSimplified`.`finalSla`  AS `finalSLA`,
+       `api_assessment`.`vw_reportingAgingSimplified`.`apiOrigin` AS `apiOrigin`,
+       sum(`api_assessment`.`vw_reportingAgingSimplified`.`CNT`)  AS `Grand Total`
+from `api_assessment`.`vw_reportingAgingSimplified`
+group by `api_assessment`.`vw_reportingAgingSimplified`.`vpOwner`,
+         `api_assessment`.`vw_reportingAgingSimplified`.`finalSla`,
+         `api_assessment`.`vw_reportingAgingSimplified`.`apiOrigin`
+order by `Grand Total` desc;
+
+create view vw_reportingAgingSimplified as
+select `api_assessment`.`vw_exposureAging`.`aging`        AS `aging`,
+       `api_assessment`.`vw_exposureAging`.`vpOwner`      AS `vpOwner`,
+       `api_assessment`.`vw_exposureAging`.`finalSla`     AS `finalSla`,
+       `api_assessment`.`vw_exposureAging`.`apiOrigin`    AS `apiOrigin`,
+       count(`api_assessment`.`vw_exposureAging`.`aging`) AS `CNT`
+from `api_assessment`.`vw_exposureAging`
+where (`api_assessment`.`vw_exposureAging`.`completedDate` is null)
+group by `api_assessment`.`vw_exposureAging`.`aging`, `api_assessment`.`vw_exposureAging`.`vpOwner`,
+         `api_assessment`.`vw_exposureAging`.`finalSla`, `api_assessment`.`vw_exposureAging`.`apiOrigin`
+order by `api_assessment`.`vw_exposureAging`.`aging`, `api_assessment`.`vw_exposureAging`.`vpOwner`;
+
+create view vw_reviewsByDate as
+select `intk`.`name`         AS `intake`,
+       `apio`.`name`         AS `apiOrigin`,
+       `ct`.`name`           AS `vpOwner`,
+       `asm`.`submittedDate` AS `submittedDate`,
+       `st`.`name`           AS `State`,
+       count(0)              AS `reviewcount`
+from (((((`api_assessment`.`apis` `api` left join `api_assessment`.`assessments` `asm`
+          on ((`api`.`id` = `asm`.`apiId`))) left join `api_assessment`.`intakes` `intk`
+         on ((`intk`.`id` = `asm`.`intakeId`))) left join `api_assessment`.`apiorigins` `apio`
+        on ((`apio`.`id` = `api`.`apiOriginId`))) join `api_assessment`.`states` `st`
+       on ((`st`.`id` = `asm`.`stateId`))) left join `api_assessment`.`contacts` `ct`
+      on (((`ct`.`id` = `api`.`vpOwnerId`) and (`ct`.`roleId` = (select `api_assessment`.`contactroles`.`id`
+                                                                 from `api_assessment`.`contactroles`
+                                                                 where (`api_assessment`.`contactroles`.`role` = 'vpOwner'))))))
+group by `intk`.`name`, `apio`.`name`, `ct`.`name`, `asm`.`submittedDate`, `st`.`name`;
+
+create view vw_reviewsByWeek as
+select `intk`.`name`                        AS `intake`,
+       `apio`.`name`                        AS `apiOrigin`,
+       (week(`asm`.`submittedDate`, 0) + 1) AS `reviewweek`,
+       count(0)                             AS `reviewcount`
+from (((`api_assessment`.`apis` `api` left join `api_assessment`.`assessments` `asm`
+        on ((`api`.`id` = `asm`.`apiId`))) left join `api_assessment`.`intakes` `intk`
+       on ((`intk`.`id` = `asm`.`intakeId`))) left join `api_assessment`.`apiorigins` `apio`
+      on ((`apio`.`id` = `api`.`apiOriginId`)))
+group by `intk`.`name`, `apio`.`name`, (week(`asm`.`submittedDate`, 0) + 1);
+
+create view vw_rpt_AssessorStats as
+select `ast`.`assessorId`                           AS `assessorID`,
+       concat(`c`.`firstname`, ' ', `c`.`lastname`) AS `Name`,
+       `c`.`name`                                   AS `Login`,
+       `s`.`name`                                   AS `State`,
+       `i`.`name`                                   AS `Intake`,
+       `ast`.`id`                                   AS `assessmentId`,
+       `ast`.`dateAdded`                            AS `dateAdded`,
+       `ast`.`submittedDate`                        AS `submittedDate`,
+       yearweek(`ast`.`dateAdded`, 0)               AS `evalPeriod`,
+       monthname(`ast`.`dateAdded`)                 AS `Month`,
+       year(`ast`.`dateAdded`)                      AS `Year`
+from (((`api_assessment`.`assessments` `ast` join `api_assessment`.`contacts` `c`
+        on ((`ast`.`assessorId` = `c`.`id`))) join `api_assessment`.`intakes` `i`
+       on ((`ast`.`intakeId` = `i`.`id`))) join `api_assessment`.`states` `s` on ((`ast`.`stateId` = `s`.`id`)));
+
+create view vw_rpt_AssessorsAssignments as
+select `aw`.`id`                                      AS `WorkflowId`,
+       `aw`.`apiInventoryId`                          AS `InventoryId`,
+       `ai`.`apiProxyPath`                            AS `apiProxyPath`,
+       `ai`.`apiBasePath`                             AS `apiBasePath`,
+       `ai`.`apiResourcePath`                         AS `apiResourcePath`,
+       `aw`.`assessmentId`                            AS `assessmentId`,
+       `c1`.`name`                                    AS `AssignedTo`,
+       concat(`c2`.`firstname`, ' ', `c2`.`lastname`) AS `AssignedBy`,
+       `aw`.`reviewerNotes`                           AS `reviewerNotes`,
+       `aw`.`assessorNotes`                           AS `assessorNotes`,
+       `i`.`name`                                     AS `Intake`,
+       `aw`.`dateAdded`                               AS `AssignedOn`,
+       `ws`.`name`                                    AS `Status`,
+       monthname(`aw`.`dateAdded`)                    AS `Month`,
+       yearweek(`aw`.`dateAdded`, 0)                  AS `evalPeriod`
+from (((((`api_assessment`.`apiworkflow` `aw` join `api_assessment`.`contacts` `c1`
+          on ((`aw`.`assignedTo` = `c1`.`id`))) join `api_assessment`.`contacts` `c2`
+         on ((`aw`.`assignedBy` = `c2`.`id`))) join `api_assessment`.`intakes` `i`
+        on ((`i`.`id` = `aw`.`intakeId`))) join `api_assessment`.`workflowstatus` `ws`
+       on ((`ws`.`id` = `aw`.`workflowstatusId`))) join `api_assessment`.`apiInventory` `ai`
+      on ((`ai`.`id` = `aw`.`apiInventoryId`)))
+where (cast(`aw`.`assignedOn` as date) >= '2022-01-01')
+order by `c1`.`name`, `ws`.`name`, `i`.`name`, `aw`.`dateAdded`;
+
+create view vw_rpt_csde_violations as
+select `asm`.`id`                                      AS `id`,
+       `ai`.`apiProxyPath`                             AS `apiProxyPath`,
+       `ai`.`apiBasePath`                              AS `apiBasePath`,
+       `ai`.`apiResourcePath`                          AS `apiResourcePath`,
+       `ss`.`originalSecurityPractice`                 AS `originalSecurityPractice`,
+       `ss`.`longDescription`                          AS `longDescription`,
+       `ss`.`devCenterURL`                             AS `devCenterURL`,
+       `ss`.`id`                                       AS `Standard Id`,
+       `rv`.`remediationValue`                         AS `remediationValue`,
+       date_format(`asmr`.`dateInformed`, '%m/%d/%Y')  AS `dateInformed`,
+       date_format(`asmr`.`completedDate`, '%m/%d/%Y') AS `completedDate`,
+       `asm`.`jiraId`                                  AS `jiraId`,
+       (case
+            when ((`asm`.`intakeId` = 1) and (`asm`.`stateId` = 2)) then (select `asm`.`id`
+                                                                          from (`api_assessment`.`assessments` `asm` join `api_assessment`.`apis` `a2`
+                                                                                on ((`a2`.`id` = `asm`.`apiId`)))
+                                                                          where ((`a2`.`apiBasePath` = `a`.`apiBasePath`) and
+                                                                                 (`asm`.`supersededById` is null) and
+                                                                                 (`a2`.`apiPlatformId` = 9))
+                                                                          group by `a2`.`apiBasePath`
+                                                                          order by `asm`.`id`
+                                                                          limit 1)
+            when ((`asm`.`intakeId` = 1) and (`asm`.`stateId` = 3) and (0 <> (select count(1) AS `countNull`
+                                                                              from (`api_assessment`.`assessments` `asm1` join `api_assessment`.`assessmentresults` `asr`
+                                                                                    on ((`asm1`.`id` = `asr`.`assessmentId`)))
+                                                                              where ((`asm1`.`id` = `asm`.`id`) and (`asr`.`completedDate` is null))
+                                                                              group by `asr`.`completedDate`
+                                                                              having (`countNull` >= 1)))) then NULL
+            when ((`asm`.`intakeId` = 1) and (`asm`.`stateId` = 3) and (0 <> (select count(1) AS `countNull`
+                                                                              from (`api_assessment`.`assessments` `asm1` join `api_assessment`.`assessmentresults` `asr`
+                                                                                    on ((`asm1`.`id` = `asr`.`assessmentId`)))
+                                                                              where ((`asm1`.`id` = `asm`.`id`) and (`asr`.`completedDate` is null))
+                                                                              group by `asr`.`completedDate`
+                                                                              having (`countNull` = 0))))
+                then (select `asm`.`id`
+                      from (`api_assessment`.`assessments` `asm` join `api_assessment`.`apis` `a2`
+                            on ((`a2`.`id` = `asm`.`apiId`)))
+                      where ((`a2`.`apiBasePath` = `a`.`apiBasePath`) and (`asm`.`supersededById` is null) and
+                             (`a2`.`apiPlatformId` = 9))
+                      group by `a2`.`apiBasePath`
+                      order by `asm`.`id`
+                      limit 1)
+            else `asm`.`certificationID` end)          AS `CSDEcertId`
+from (((((`api_assessment`.`apiInventory` `ai` join `api_assessment`.`apis` `a`
+          on ((`ai`.`id` = `a`.`apiInventoryId`))) join `api_assessment`.`assessments` `asm`
+         on ((`a`.`id` = `asm`.`apiId`))) join `api_assessment`.`assessmentresults` `asmr`
+        on ((`asm`.`id` = `asmr`.`assessmentId`))) join `api_assessment`.`securitystandards` `ss`
+       on ((`asmr`.`standardId` = `ss`.`id`))) join `api_assessment`.`remediationvalues` `rv`
+      on ((`asmr`.`finalSLAId` = `rv`.`id`)))
+where ((`ai`.`apiPlatformID` = 9) and (`asm`.`supersededById` is null) and (`ai`.`id` not in
+                                                                            ('49997', '49998', '49999', '50000',
+                                                                             '50001', '50002', '50003', '50004',
+                                                                             '50008', '50009', '50010', '50011',
+                                                                             '50012', '50754', '51083', '51149',
+                                                                             '51183', '51184', '51185', '51186',
+                                                                             '51432', '51433', '51434', '51435',
+                                                                             '51444', '51445', '51446', '51447',
+                                                                             '51484', '51487', '51488', '51489',
+                                                                             '51490', '51493', '51496', '51499',
+                                                                             '51758', '51759', '51760', '51761',
+                                                                             '51762', '51771', '51772', '51773',
+                                                                             '51774', '51912', '51913', '51914',
+                                                                             '51915', '51916', '51917', '51918',
+                                                                             '51919', '51920', '51921', '51922',
+                                                                             '51923', '51924', '51925', '51926',
+                                                                             '51927', '51928', '51929', '51930',
+                                                                             '51931', '51932', '51933', '51934',
+                                                                             '51935', '52093', '52097', '52098',
+                                                                             '52099', '52100', '52101', '52105',
+                                                                             '52106', '52107', '52108', '52109',
+                                                                             '52181', '52182', '52183', '52184',
+                                                                             '52185', '52186', '52187', '52188',
+                                                                             '52189', '52190', '52191', '52192',
+                                                                             '52193', '52198', '52199', '52200',
+                                                                             '52201', '52202', '52204', '52205',
+                                                                             '52206', '52207', '52208', '52209',
+                                                                             '52210', '52211', '52212', '52213',
+                                                                             '52214', '52243', '52244', '52245',
+                                                                             '52246', '52247', '52248', '52249',
+                                                                             '52250', '52251', '52252', '52253',
+                                                                             '52254', '52255', '52256', '52257',
+                                                                             '52258', '52259', '52355', '52356',
+                                                                             '52357', '52371', '52372', '52386',
+                                                                             '52387', '52600', '52601', '72129',
+                                                                             '71998', '71964', '67536', '67537',
+                                                                             '67538', '67539', '67540', '67541',
+                                                                             '67542', '67543', '67544', '67545',
+                                                                             '67546', '67547', '67548', '67549',
+                                                                             '67550', '67551', '67552', '67554',
+                                                                             '67570', '67576', '67596', '67614',
+                                                                             '67622', '67626', '67650', '67651',
+                                                                             '67657', '67698', '67702', '67737',
+                                                                             '67777', '67779', '67794', '67816',
+                                                                             '67819', '67827', '67830', '67840',
+                                                                             '67868', '67897', '67914', '67942',
+                                                                             '68345', '68358', '68390', '71651',
+                                                                             '52386', '52387', '52418', '52431',
+                                                                             '52432', '52433', '52434', '52435',
+                                                                             '52436', '52437', '52444', '52445',
+                                                                             '52446', '52447', '52448', '52449',
+                                                                             '52450', '52479', '52480', '52481',
+                                                                             '52482', '52487', '52488', '52491',
+                                                                             '52492', '52493', '52494', '52495',
+                                                                             '52496', '52497', '52525', '52526',
+                                                                             '52527', '52528', '52529', '52530',
+                                                                             '52531', '52536', '52537', '52538',
+                                                                             '52539', '52540', '52541', '52542',
+                                                                             '52543', '52544', '52545', '52546',
+                                                                             '52547', '52551', '52552', '52553',
+                                                                             '52554', '52555', '52556', '52557',
+                                                                             '52558', '52559', '52560', '52561',
+                                                                             '52562', '52563', '52564', '52565',
+                                                                             '52566', '52567', '52568', '52569',
+                                                                             '52570', '52571', '52572', '52573',
+                                                                             '52574', '52575', '52576', '52577',
+                                                                             '52578', '52579', '52580', '52581',
+                                                                             '52582', '52583', '52584', '52585',
+                                                                             '52586', '52587', '52588', '52589',
+                                                                             '52590', '52591', '52592', '52593',
+                                                                             '52594', '52595', '52596', '52597',
+                                                                             '52598', '52599', '50779', '67766',
+                                                                             '51767', '51768', '67947', '51770',
+                                                                             '52826', '52827', '52828', '52829',
+                                                                             '52830', '52846', '52847', '52848',
+                                                                             '52849', '52850', '52851', '52852',
+                                                                             '52853', '52854', '52855', '52834',
+                                                                             '52835', '52837', '52841', '52842',
+                                                                             '52843', '52870', '52871', '52872',
+                                                                             '52873', '52874', '52875', '52951',
+                                                                             '72155', '50489', '67559', '67713',
+                                                                             '67665', '67608', '50508', '67859',
+                                                                             '67647', '72005', '67732', '50516',
+                                                                             '67751', '50518', '71972', '67789',
+                                                                             '50521', '71984', '50523', '51905',
+                                                                             '51909', '52034', '52039', '51953',
+                                                                             '51956', '50807', '67568', '67668',
+                                                                             '74304', '67773', '50805', '72366',
+                                                                             '72365', '67648', '67562', '67926',
+                                                                             '72130', '71974', '52363', '67627',
+                                                                             '72027', '67724', '67872', '67924', 50007,
+                                                                             50006, 50005, 50013, 67676, 51289, 51085,
+                                                                             51084, 52139, 72393, 67797, 51092, 67741,
+                                                                             51804, 51802, 51801, 51800, 51803, 50705,
+                                                                             74320, 51158, 51159, 51160, 51161, 51162,
+                                                                             51163, 51164, 51165, 51166, 51167, 51168,
+                                                                             51169, 51170, 51171, 51172, 51173, 51174,
+                                                                             51175, 51176, 51177, 51178, 51179, 51180,
+                                                                             51181, 51182, 51154, 51155, 51156, 51157)))
+order by `asm`.`id`;
+
+create view vw_rpt_evaluationsbyMonth as
+select `api_assessment`.`intakes`.`name` AS `Intake`,
+       `ast`.`dateAdded`                 AS `dateadded`,
+       month(`ast`.`submittedDate`)      AS `MonthofYear`
+from (`api_assessment`.`assessments` `ast` join `api_assessment`.`intakes`
+      on ((`api_assessment`.`intakes`.`id` = `ast`.`intakeId`)))
+order by `ast`.`submittedDate`;
+
